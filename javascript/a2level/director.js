@@ -346,27 +346,46 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
    */
   class LLMStreamDirector {
     constructor(config = {}) {
-      this.provider = config.provider || 'openai'; // 'openai' | 'gemini'
-      this.endpoint = config.endpoint || 'https://api.openai.com/v1/chat/completions';
+      this.provider = config.provider || 'sglang'; // 'sglang' | 'openai' | 'gemini'
+      this.endpoint = config.endpoint || '';
       this.apiKey = config.apiKey || '';
-      this.model = config.model || 'gpt-4o-mini';
+      this.model = config.model || 'Qwen/Qwen4-35B-A3B-FP8';
+      this.disableThinking = config.disableThinking !== false;
       this.busy = false;
       this.controller = null;
       this.beatIndex = 0;
       this.measuredTps = 0;
+      this.lastTtftMs = 0;
     }
 
     configure(cfg) {
       if (cfg.provider) this.provider = cfg.provider;
-      if (cfg.endpoint) this.endpoint = cfg.endpoint.trim();
+      if (cfg.endpoint !== undefined) this.endpoint = cfg.endpoint.trim();
       if (cfg.apiKey !== undefined) this.apiKey = cfg.apiKey.trim();
-      if (cfg.model) this.model = cfg.model.trim();
+      if (cfg.model !== undefined && cfg.model.trim()) this.model = cfg.model.trim();
+      if (cfg.disableThinking !== undefined) this.disableThinking = !!cfg.disableThinking;
+    }
+
+    _resolveEndpoint() {
+      const raw = (this.endpoint || '').trim().replace(/\/+$/, '');
+      if (this.provider === 'gemini') {
+        const base =
+          raw ||
+          `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent`;
+        const sep = base.includes('?') ? '&' : '?';
+        return `${base}${sep}alt=sse&key=${encodeURIComponent(this.apiKey)}`;
+      }
+      if (!raw) return '';
+      if (raw.endsWith('/chat/completions')) return raw;
+      if (raw.endsWith('/v1')) return `${raw}/chat/completions`;
+      return `${raw}/v1/chat/completions`;
     }
 
     reset() {
       this.abort();
       this.beatIndex = 0;
       this.measuredTps = 0;
+      this.lastTtftMs = 0;
     }
 
     abort() {
@@ -385,8 +404,13 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
 
     requestNextBeat(payload, { onTokenChunk, onComplete, onError }) {
       if (this.busy) return false;
-      if (!this.apiKey && !this.endpoint.includes('localhost') && !this.endpoint.includes('127.0.0.1')) {
-        if (onError) onError(new Error('Missing API Key for Real LLM mode'));
+      const url = this._resolveEndpoint();
+      if (!url) {
+        if (onError) onError(new Error('请先填写 SGLang / LLM Endpoint URL'));
+        return false;
+      }
+      if (this.provider === 'gemini' && !this.apiKey) {
+        if (onError) onError(new Error('Gemini 模式需要填写 API Key'));
         return false;
       }
 
@@ -398,22 +422,50 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
         `Generate Beat #${this.beatIndex} (~24 tiles) as raw A2Level v0.1 JSONL lines ONLY.\n` +
         `Current Frontier & Player Snapshot:\n${JSON.stringify(payload)}`;
 
-      this._streamRequest(userPrompt, { onTokenChunk, onComplete, onError });
+      this._streamRequest(url, userPrompt, { onTokenChunk, onComplete, onError });
       return true;
     }
 
-    async _streamRequest(userPrompt, { onTokenChunk, onComplete, onError }) {
-      const startTime = Date.now();
+    /**
+     * Run a single-beat live latency & decode throughput probe against the configured endpoint.
+     */
+    async probeEndpoint(payload) {
+      const url = this._resolveEndpoint();
+      if (!url) throw new Error('请先填写 SGLang / LLM Endpoint URL');
+      let fullText = '';
+      let metrics = { ttftMs: 0, decodeTps: 0, totalMs: 0, tokens: 0 };
+      const userPrompt =
+        `Generate Beat #1 (~24 tiles) as raw A2Level v0.1 JSONL lines ONLY.\n` +
+        `Current Frontier & Player Snapshot:\n${JSON.stringify(payload)}`;
+
+      await new Promise((resolve, reject) => {
+        this.busy = true;
+        this.controller = new AbortController();
+        this._streamRequest(url, userPrompt, {
+          onTokenChunk: (delta) => {
+            fullText += delta;
+          },
+          onComplete: (info) => {
+            metrics = info;
+            resolve();
+          },
+          onError: (err) => reject(err),
+        });
+      });
+      return { url, text: fullText, ...metrics };
+    }
+
+    async _streamRequest(url, userPrompt, { onTokenChunk, onComplete, onError }) {
+      const startTime = performance.now ? performance.now() : Date.now();
+      let firstTokenAt = 0;
       let charsSent = 0;
+      let usageCompletionTokens = 0;
+      let inThinkBlock = false;
+      let pendingTagBuf = '';
 
       try {
         let resp;
         if (this.provider === 'gemini') {
-          const base =
-            this.endpoint ||
-            `https://generativelanguage.googleapis.com/v1beta/models/${this.model}:streamGenerateContent`;
-          const sep = base.includes('?') ? '&' : '?';
-          const url = `${base}${sep}alt=sse&key=${encodeURIComponent(this.apiKey)}`;
           resp = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -425,34 +477,74 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
             }),
           });
         } else {
-          resp = await fetch(this.endpoint, {
+          const body = {
+            model: this.model,
+            stream: true,
+            stream_options: { include_usage: true },
+            temperature: 0.7,
+            max_tokens: 650,
+            messages: [
+              { role: 'system', content: A2LEVEL_SYSTEM_PROMPT },
+              { role: 'user', content: userPrompt },
+            ],
+          };
+          // Disable thinking for SGLang / Qwen4-35B-A3B to maximize JSONL streaming responsiveness
+          if (this.provider === 'sglang' && this.disableThinking) {
+            body.chat_template_kwargs = { enable_thinking: false };
+          }
+          resp = await fetch(url, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
             },
             signal: this.controller.signal,
-            body: JSON.stringify({
-              model: this.model,
-              stream: true,
-              temperature: 0.75,
-              max_tokens: 700,
-              messages: [
-                { role: 'system', content: A2LEVEL_SYSTEM_PROMPT },
-                { role: 'user', content: userPrompt },
-              ],
-            }),
+            body: JSON.stringify(body),
           });
         }
 
         if (!resp.ok) {
           const errText = await resp.text().catch(() => '');
-          throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 160)}`);
+          throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 180)}`);
         }
 
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let sseBuf = '';
+
+        const stripThinkDelta = (rawDelta) => {
+          let s = pendingTagBuf + rawDelta;
+          pendingTagBuf = '';
+          let out = '';
+          while (s.length > 0) {
+            if (inThinkBlock) {
+              const closeIdx = s.indexOf('</think>');
+              if (closeIdx === -1) {
+                pendingTagBuf = s.slice(-8);
+                return out;
+              }
+              inThinkBlock = false;
+              s = s.slice(closeIdx + 8);
+            } else {
+              const openIdx = s.indexOf('<think>');
+              if (openIdx === -1) {
+                // Keep tail in case '<think>' is split across packets
+                const partial = s.lastIndexOf('<');
+                if (partial !== -1 && s.length - partial < 7) {
+                  out += s.slice(0, partial);
+                  pendingTagBuf = s.slice(partial);
+                } else {
+                  out += s;
+                }
+                return out;
+              }
+              out += s.slice(0, openIdx);
+              inThinkBlock = true;
+              s = s.slice(openIdx + 7);
+            }
+          }
+          return out;
+        };
 
         while (true) {
           const { value, done } = await reader.read();
@@ -469,6 +561,9 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
 
             try {
               const parsed = JSON.parse(dataStr);
+              if (parsed?.usage?.completion_tokens) {
+                usageCompletionTokens = parsed.usage.completion_tokens;
+              }
               let delta = '';
               if (this.provider === 'gemini') {
                 delta = parsed?.candidates?.[0]?.content?.parts?.[0]?.text || '';
@@ -476,18 +571,38 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
                 delta = parsed?.choices?.[0]?.delta?.content || '';
               }
               if (delta) {
-                charsSent += delta.length;
-                const elapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000);
-                this.measuredTps = Math.round(charsSent / 3.8 / elapsedSec);
-                if (onTokenChunk) onTokenChunk(delta, this.measuredTps);
+                const now = performance.now ? performance.now() : Date.now();
+                const cleaned = stripThinkDelta(delta);
+                if (cleaned) {
+                  if (!firstTokenAt) {
+                    firstTokenAt = now;
+                    this.lastTtftMs = Math.round(firstTokenAt - startTime);
+                  }
+                  charsSent += cleaned.length;
+                  const decodeSec = Math.max(0.05, (now - firstTokenAt) / 1000);
+                  const estTokens = usageCompletionTokens || charsSent / 3.8;
+                  this.measuredTps = Math.round(estTokens / decodeSec);
+                  if (onTokenChunk) onTokenChunk(cleaned, this.measuredTps, this.lastTtftMs);
+                }
               }
             } catch (_ignore) {}
           }
         }
 
+        const endTime = performance.now ? performance.now() : Date.now();
+        const totalMs = Math.round(endTime - startTime);
+        const ttftMs = firstTokenAt ? Math.round(firstTokenAt - startTime) : totalMs;
+        const decodeSec = Math.max(0.05, (endTime - (firstTokenAt || startTime)) / 1000);
+        const tokens = usageCompletionTokens || Math.round(charsSent / 3.8);
+        const decodeTps = Math.round(tokens / decodeSec);
+        this.measuredTps = decodeTps;
+        this.lastTtftMs = ttftMs;
+
         this.busy = false;
         this.controller = null;
-        if (onComplete) onComplete({ beatIndex: this.beatIndex, chars: charsSent });
+        if (onComplete) {
+          onComplete({ beatIndex: this.beatIndex, chars: charsSent, tokens, ttftMs, decodeTps, totalMs });
+        }
       } catch (err) {
         this.busy = false;
         this.controller = null;

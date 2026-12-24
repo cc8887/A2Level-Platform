@@ -128,7 +128,8 @@
         kpiBufferBar.style.backgroundColor =
           buf < 3 ? '#f87171' : buf < 8 ? '#fbbf24' : buf < 18 ? '#38f6ff' : '#34d399';
 
-        kpiThroughput.textContent = `${t.measuredTps || 0} tok/s vs ${t.effectiveScrollSpeed} 格/s`;
+        const ttftSuffix = t.lastTtftMs ? ` · TTFT ${t.lastTtftMs}ms` : '';
+        kpiThroughput.textContent = `${t.measuredTps || 0} tok/s (${t.effectiveScrollSpeed}格/s${ttftSuffix})`;
         kpiStats.textContent = `✓${t.stats.accepted}  🔧${t.stats.repaired}  ⚡${t.stats.fallbacks}  ✕${t.stats.dropped}`;
         const stateMap = { small: '小马里奥', big: '大马里奥', fire: '火焰马里奥' };
         kpiPlayer.textContent = `${stateMap[t.playerState] || t.playerState} · ${t.distTiles}格 · ${t.score}分`;
@@ -169,6 +170,7 @@
 
     btnLLM.addEventListener('click', () => {
       setActiveModeButton('llm');
+      syncLLMConfig();
     });
 
     // Real LLM config binding
@@ -176,6 +178,8 @@
     const llmEndpoint = el('llm-endpoint');
     const llmModel = el('llm-model');
     const llmApiKey = el('llm-apikey');
+    const llmNoThink = el('llm-no-think');
+    const btnProbeLlm = el('btn-probe-llm');
 
     function syncLLMConfig() {
       controller.configureLLM({
@@ -183,11 +187,18 @@
         endpoint: llmEndpoint.value,
         model: llmModel.value,
         apiKey: llmApiKey.value,
+        disableThinking: llmNoThink ? llmNoThink.checked : true,
       });
     }
 
     llmProvider.addEventListener('change', () => {
-      if (llmProvider.value === 'gemini') {
+      if (llmProvider.value === 'sglang') {
+        llmModel.value = 'Qwen/Qwen4-35B-A3B-FP8';
+        if (llmEndpoint.value.includes('api.openai.com') || llmEndpoint.value.includes('generativelanguage')) {
+          llmEndpoint.value = '';
+        }
+        llmEndpoint.placeholder = 'https://xxxx.trycloudflare.com/v1/chat/completions';
+      } else if (llmProvider.value === 'gemini') {
         llmModel.value = 'gemini-2.5-flash';
         llmEndpoint.value = `https://generativelanguage.googleapis.com/v1beta/models/${llmModel.value}:streamGenerateContent`;
       } else {
@@ -197,6 +208,48 @@
       syncLLMConfig();
     });
     [llmEndpoint, llmModel, llmApiKey].forEach((inp) => inp.addEventListener('input', syncLLMConfig));
+    if (llmNoThink) llmNoThink.addEventListener('change', syncLLMConfig);
+    syncLLMConfig();
+
+    if (btnProbeLlm) {
+      btnProbeLlm.addEventListener('click', async () => {
+        syncLLMConfig();
+        setActiveModeButton('llm');
+        btnProbeLlm.disabled = true;
+        btnProbeLlm.textContent = '测速中...';
+        appendLog({
+          status: 'UPSTREAM',
+          tagText: 'PROBE',
+          code: 'SGLANG_BENCH_START',
+          action: `正在向 ${llmEndpoint.value || '(未填Endpoint)'} 发送 1 个真实关卡小节测速请求...`,
+        });
+        try {
+          const res = await controller.probeLLM();
+          const beforeX = controller.runtime.cursorX;
+          controller.injectRawJsonl(res.text);
+          const tilesGenerated = controller.runtime.cursorX - beforeX;
+          const tilesPerSec = res.totalMs > 0 ? ((tilesGenerated / res.totalMs) * 1000).toFixed(1) : '0';
+          appendLog({
+            status: 'ACCEPTED',
+            tagText: 'BENCH',
+            code: `TTFT ${res.ttftMs}ms · ${res.decodeTps} tok/s`,
+            action: `共生成 ${res.tokens} tok / ${tilesGenerated} 格地形（等效 ${tilesPerSec} 格/s，总耗时 ${res.totalMs}ms）`,
+            hint: res.decodeTps >= 25 ? '吞吐远超默认 2.5 格/s 卷轴需求，可直接点击「开始卷轴」实时游玩！' : '当前吞吐偏低，建议降低卷轴倍率或开启 MTP 投机解码。',
+          });
+        } catch (err) {
+          appendLog({
+            status: 'DROPPED',
+            tagText: 'ERR',
+            code: 'PROBE_FAILED',
+            action: err ? err.message : String(err),
+            hint: '请确认 Colab SGLang 服务已启动、CORS 代理已开启，且粘贴了正确的公网隧道 URL。',
+          });
+        } finally {
+          btnProbeLlm.disabled = false;
+          btnProbeLlm.textContent = '⚡ 测速连通';
+        }
+      });
+    }
 
     // Playback actions
     btnStartPause.addEventListener('click', () => {

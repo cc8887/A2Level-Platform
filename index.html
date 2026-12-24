@@ -38,22 +38,27 @@
         <label>
           协议
           <select id="llm-provider">
+            <option value="sglang" selected>SGLang (Qwen4-35B / Colab / AMD)</option>
             <option value="openai">OpenAI 兼容 SSE</option>
             <option value="gemini">Google Gemini SSE</option>
           </select>
         </label>
         <label>
           Endpoint
-          <input id="llm-endpoint" name="endpoint" value="https://api.openai.com/v1/chat/completions" />
+          <input id="llm-endpoint" name="endpoint" placeholder="https://xxxx.trycloudflare.com/v1/chat/completions" value="" />
         </label>
         <label>
           Model
-          <input id="llm-model" name="model" value="gpt-4o-mini" />
+          <input id="llm-model" name="model" value="Qwen/Qwen4-35B-A3B-FP8" />
         </label>
         <label>
           API Key
-          <input id="llm-apikey" name="apiKey" type="password" placeholder="sk-... 或 AIza..." />
+          <input id="llm-apikey" name="apiKey" type="password" placeholder="SGLang 隧道可留空" />
         </label>
+        <label title="关闭 Qwen4 思考链以大幅降低首字延迟">
+          <input id="llm-no-think" type="checkbox" checked /> 禁用思考
+        </label>
+        <button id="btn-probe-llm" class="btn-warn" title="发送一轮真实关卡请求并测量 TTFT 与 Decode tok/s">⚡ 测速连通</button>
       </div>
 
       <main class="workspace">

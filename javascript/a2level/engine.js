@@ -281,6 +281,7 @@
       this.paused = false;
       this.lastError = '';
       this.measuredTps = 0;
+      this.lastTtftMs = 0;
 
       this._initPhaser();
     }
@@ -301,6 +302,14 @@
 
     configureLLM(cfg) {
       this.llmDirector.configure(cfg);
+    }
+
+    async probeLLM() {
+      const payload = this.runtime.buildNeedMoreTrackPayload();
+      const res = await this.llmDirector.probeEndpoint(payload);
+      this.measuredTps = res.decodeTps || 0;
+      this.lastTtftMs = res.ttftMs || 0;
+      return res;
     }
 
     setScrollMultiplier(mult) {
@@ -2080,8 +2089,9 @@
           if (controller.onUpstreamEvent) controller.onUpstreamEvent(payload);
 
           director.requestNextBeat(payload, {
-            onTokenChunk: (chunk, tps) => {
+            onTokenChunk: (chunk, tps, ttftMs) => {
               controller.measuredTps = tps || 0;
+              if (ttftMs) controller.lastTtftMs = ttftMs;
               controller.runtime.feedChunk(chunk);
               // Safety idle flush if model pauses mid-beat
               if (this.flushIdleTimer) clearTimeout(this.flushIdleTimer);
@@ -2089,8 +2099,10 @@
                 if (this.ready && !this.gameOver) controller.runtime.flush(true);
               }, 350);
             },
-            onComplete: () => {
+            onComplete: (info) => {
               if (this.flushIdleTimer) clearTimeout(this.flushIdleTimer);
+              if (info && info.decodeTps) controller.measuredTps = info.decodeTps;
+              if (info && info.ttftMs) controller.lastTtftMs = info.ttftMs;
               controller.runtime.flush(true);
               this.recentHits = Math.max(0, this.recentHits - 1);
             },
@@ -2194,6 +2206,7 @@
             effectiveScrollSpeed: Number(this.effectiveScrollSpeed.toFixed(2)),
             scrollStatus: this.scrollStatus,
             measuredTps: controller.measuredTps,
+            lastTtftMs: controller.lastTtftMs || controller.getActiveDirector().lastTtftMs || 0,
             directorBusy: controller.getActiveDirector().busy,
             stalled: controller.getActiveDirector().isStalled(),
             stats: Object.assign({}, controller.runtime.stats),
