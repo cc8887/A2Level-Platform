@@ -1,0 +1,13 @@
+{
+  "name": "a2level-mario-playground",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A2Level v0.1 streaming auto-scroll Mario protocol verifier",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test tests/a2level-parser.test.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "decent-anthem-rvc14",
+    "production": "decent-anthem-rvc14"
+  }
+}
