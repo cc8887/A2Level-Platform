@@ -11,8 +11,8 @@
  *  - Dual-watermark buffer scheduler with elastic slowdown & emergency fallback bridge
  */
 (function (root, factory) {
-  root.A2LevelEngine = factory();
-})(typeof self !== 'undefined' ? self : this, function () {
+  root.A2LevelEngine = factory(root);
+})(typeof self !== 'undefined' ? self : this, function (root) {
   'use strict';
 
   const TILE = 48; // 16px NES tile * 3
@@ -2204,7 +2204,7 @@
       }
 
       this.game = new Phaser.Game({
-        type: Phaser.AUTO,
+        type: Phaser.CANVAS,
         width: VIEW_W,
         height: VIEW_H,
         parent: this.parentId,
