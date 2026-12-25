@@ -1,2 +1,7 @@
 recordings/*.mp4
 recordings/*.png
+.firebaserc
+node_modules/
+.DS_Store
+Thumbs.db
+*.log

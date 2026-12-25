@@ -3,10 +3,34 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 
 const ROOT_DIR = __dirname;
-const PORT = Number(process.env.PORT) || 8080;
-const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+function parseCliArgs(argv) {
+  const opts = {
+    port: Number(process.env.PORT) || 8080,
+    host: process.env.HOST || (process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1'),
+    autoPort: process.env.AUTO_PORT === '1' || process.env.AUTO_PORT === 'true',
+    openBrowser: false,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--port' || arg === '-p') && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) opts.port = parsed;
+    } else if ((arg === '--host' || arg === '-H') && argv[i + 1]) {
+      opts.host = argv[++i];
+    } else if (arg === '--auto-port') {
+      opts.autoPort = true;
+    } else if (arg === '--open') {
+      opts.openBrowser = true;
+    }
+  }
+  return opts;
+}
+
+const CLI = parseCliArgs(process.argv);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -27,7 +51,7 @@ const MIME_TYPES = {
   '.xml': 'application/xml; charset=utf-8',
 };
 
-const BLOCKED_PREFIXES = ['/tests', '/docs', '/.git', '/server.js', '/package.json'];
+const BLOCKED_PREFIXES = ['/tests', '/docs', '/.git', '/server.js', '/package.json', '/scripts', '/notebooks'];
 
 function safeResolve(urlPath) {
   let pathname;
@@ -47,6 +71,20 @@ function safeResolve(urlPath) {
   return fullPath;
 }
 
+function openUrlInBrowser(url) {
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch (_err) {
+    // Non-fatal: user can open URL manually
+  }
+}
+
 const server = http.createServer((req, res) => {
   if (!req.url) {
     res.writeHead(400);
@@ -56,7 +94,7 @@ const server = http.createServer((req, res) => {
 
   if (req.url === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, service: 'a2level-mario-playground' }));
+    res.end(JSON.stringify({ ok: true, service: 'a2level-platform' }));
     return;
   }
 
@@ -145,6 +183,32 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`A2Level Mario Playground listening on http://localhost:${PORT}`);
+let currentPort = CLI.port;
+const maxPort = CLI.autoPort ? Math.min(65535, CLI.port + 20) : CLI.port;
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE' && currentPort < maxPort) {
+    console.warn(`[A2Level] 端口 ${currentPort} 已被占用，自动尝试 ${currentPort + 1} ...`);
+    currentPort += 1;
+    server.listen(currentPort, CLI.host);
+    return;
+  }
+  console.error(`[A2Level] 服务启动失败:`, err.message || err);
+  process.exit(1);
+});
+
+server.listen(currentPort, CLI.host, () => {
+  const displayHost = CLI.host === '0.0.0.0' ? 'localhost' : CLI.host;
+  const localUrl = `http://${displayHost}:${currentPort}`;
+  console.log('');
+  console.log('============================================================');
+  console.log('  A2Level v0.1 · 实时流式造路马里奥本地服务已启动');
+  console.log(`  访问地址 : ${localUrl}`);
+  console.log(`  健康检查 : ${localUrl}/healthz`);
+  console.log('  停止服务 : 按 Ctrl + C');
+  console.log('============================================================');
+  console.log('');
+  if (CLI.openBrowser) {
+    openUrlInBrowser(localUrl);
+  }
 });
