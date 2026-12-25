@@ -284,9 +284,9 @@
           if (strippedFence) this.pendingFenceStripped = true;
           if (isFinal) {
             const rawTail = buf.slice(start).trim();
-            if (rawTail.length > 1) {
+            if (rawTail.length > 0) {
               const repaired = this._tryParseTolerant(rawTail + '}');
-              if (repaired.obj) {
+              if (repaired.obj && typeof repaired.obj === 'object' && !Array.isArray(repaired.obj)) {
                 this.pendingFenceStripped = false;
                 results.push({
                   rawText: rawTail,
@@ -294,6 +294,17 @@
                   lexNotes: [
                     ...(strippedFence ? ['LEX_FENCE_STRIPPED'] : []),
                     'LEX_JSON_REPAIRED',
+                  ],
+                });
+              } else {
+                this.pendingFenceStripped = false;
+                results.push({
+                  rawText: rawTail,
+                  obj: null,
+                  error: repaired.error || 'Truncated JSON object at end of stream',
+                  lexNotes: [
+                    ...(strippedFence ? ['LEX_FENCE_STRIPPED'] : []),
+                    'LEX_PARSE_FAILED',
                   ],
                 });
               }
@@ -322,7 +333,7 @@
             rawText,
             obj: null,
             error: parsed.error || 'Malformed JSON object',
-            lexNotes: ['LEX_PARSE_FAILED'],
+            lexNotes: [...notes, 'LEX_PARSE_FAILED'],
           });
         }
 
@@ -590,7 +601,8 @@
 
       this.stagedSpan = null;
       this.diagnostics = [];
-      this.repairHistogram = new Map(); // code -> { count, hint }
+      this.repairHistogram = new Map(); // code -> { count, hint } (teach-back sliding histogram)
+      this.repairCodeCounts = new Map(); // code -> total AI repair/drop count across session
       this.stats = {
         totalParsed: 0,
         accepted: 0,
@@ -598,7 +610,120 @@
         dropped: 0,
         fallbacks: 0,
         beatsCompleted: 0,
+        // Pure AI JSON & client-side compatibility counters (excludes emergency starvation bridges)
+        aiOpsTotal: 0,
+        aiAccepted: 0,
+        aiRepaired: 0,
+        aiDropped: 0,
+        jsonAttempted: 0,
+        jsonStrictOk: 0,
+        jsonSyntaxRepaired: 0,
+        jsonParseFailed: 0,
+        jsonWithAnyLexDefect: 0,
+        lexFenceStripped: 0,
+        lexAliasNormalized: 0,
       };
+    }
+
+    static computeQualityMetrics(stats, repairCodeCounts = null, topN = 5) {
+      const s = stats || {};
+      const jsonAttempted = Math.max(0, s.jsonAttempted || 0);
+      const jsonParseFailed = Math.max(0, s.jsonParseFailed || 0);
+      const jsonSyntaxRepaired = Math.max(0, s.jsonSyntaxRepaired || 0);
+      const jsonStrictOk = Math.max(0, s.jsonStrictOk || 0);
+      const jsonWithAnyLexDefect = Math.max(0, s.jsonWithAnyLexDefect || 0);
+      const lexFenceStripped = Math.max(0, s.lexFenceStripped || 0);
+      const lexAliasNormalized = Math.max(0, s.lexAliasNormalized || 0);
+
+      const aiOpsTotal = Math.max(0, s.aiOpsTotal || 0);
+      const aiAccepted = Math.max(0, s.aiAccepted || 0);
+      const aiRepaired = Math.max(0, s.aiRepaired || 0);
+      const aiDropped = Math.max(0, s.aiDropped || 0);
+      const fallbacks = Math.max(0, s.fallbacks || 0);
+
+      const jsonSyntaxErrors = jsonParseFailed + jsonSyntaxRepaired;
+      const clientIntervened = aiRepaired + aiDropped;
+
+      const rate = (num, den) => (den > 0 ? Number((num / den).toFixed(4)) : 0);
+
+      let topRepairCodes = [];
+      if (repairCodeCounts && typeof repairCodeCounts.entries === 'function') {
+        topRepairCodes = Array.from(repairCodeCounts.entries())
+          .map(([code, count]) => ({
+            code,
+            count,
+            ratio: rate(count, aiOpsTotal || 1),
+          }))
+          .sort((a, b) => b.count - a.count)
+          .slice(0, topN);
+      }
+
+      return {
+        jsonAttempted,
+        jsonStrictOk,
+        jsonSyntaxRepaired,
+        jsonParseFailed,
+        jsonSyntaxErrors,
+        jsonWithAnyLexDefect,
+        lexFenceStripped,
+        lexAliasNormalized,
+        // JSON error rates:
+        // - jsonParseErrorRate: hard unparseable/truncated JSON dropped at Stage 0
+        // - jsonSyntaxErrorRate: strict JSON.parse() failures (hard fail + syntax-repaired)
+        // - jsonFormatDefectRate: any lexical defect (hard fail + syntax-repaired + markdown fence)
+        jsonParseErrorRate: rate(jsonParseFailed, jsonAttempted),
+        jsonSyntaxErrorRate: rate(jsonSyntaxErrors, jsonAttempted),
+        jsonFormatDefectRate: rate(jsonWithAnyLexDefect, jsonAttempted),
+        // Client-side compatibility & repair rates (excluding starvation emergency bridges):
+        aiOpsTotal,
+        aiAccepted,
+        aiRepaired,
+        aiDropped,
+        clientIntervened,
+        fallbacks,
+        clientRepairRate: rate(aiRepaired, aiOpsTotal),
+        clientDropRate: rate(aiDropped, aiOpsTotal),
+        clientInterventionRate: rate(clientIntervened, aiOpsTotal),
+        directAcceptRate: rate(aiAccepted, aiOpsTotal),
+        topRepairCodes,
+      };
+    }
+
+    static computeQualityDelta(beforeStats, afterStats) {
+      const b = beforeStats || {};
+      const a = afterStats || {};
+      const keys = [
+        'totalParsed',
+        'accepted',
+        'repaired',
+        'dropped',
+        'fallbacks',
+        'beatsCompleted',
+        'aiOpsTotal',
+        'aiAccepted',
+        'aiRepaired',
+        'aiDropped',
+        'jsonAttempted',
+        'jsonStrictOk',
+        'jsonSyntaxRepaired',
+        'jsonParseFailed',
+        'jsonWithAnyLexDefect',
+        'lexFenceStripped',
+        'lexAliasNormalized',
+      ];
+      const delta = {};
+      for (const k of keys) {
+        delta[k] = Math.max(0, (a[k] || 0) - (b[k] || 0));
+      }
+      return A2LevelRuntime.computeQualityMetrics(delta, null, 0);
+    }
+
+    getStatsSnapshot() {
+      return Object.assign({}, this.stats);
+    }
+
+    getQualityMetrics(topN = 5) {
+      return A2LevelRuntime.computeQualityMetrics(this.stats, this.repairCodeCounts, topN);
     }
 
     _nextId(prefix) {
@@ -746,6 +871,7 @@
         action: `EMERGENCY_BRIDGE(x=${startX}, w=${safeW}, y=${safeY})`,
         resolved: [entity],
         hintForLLM: `客户端因缓冲见底已应急续铺 ground(x=${startX}..${this.cursorX}, y=${safeY})，请直接从新 cursorX=${this.cursorX} 续写。`,
+        isEmergencyFallback: true,
       });
 
       const batch = {
@@ -768,6 +894,14 @@
 
     _recordDiagnostic(d) {
       this.seq++;
+      const {
+        isEmergencyFallback = false,
+        nonPrimaryOp = false,
+        forceAiRepaired = false,
+        upgradesSpanDiag = null,
+        ...publicFields
+      } = d || {};
+
       const diag = Object.assign(
         {
           seq: this.seq,
@@ -781,7 +915,7 @@
           resolved: [],
           hintForLLM: '',
         },
-        d
+        publicFields
       );
 
       this.diagnostics.push(diag);
@@ -791,7 +925,36 @@
       else if (diag.status === 'REPAIRED') this.stats.repaired++;
       else if (diag.status === 'DROPPED') this.stats.dropped++;
 
-      if (diag.status !== 'ACCEPTED' && diag.hintForLLM && diag.code !== 'FALLBACK_EMERGENCY_TRACK') {
+      const emergency = isEmergencyFallback || diag.code === 'FALLBACK_EMERGENCY_TRACK';
+      if (!emergency) {
+        if (nonPrimaryOp) {
+          if (diag.status !== 'ACCEPTED' && diag.code && diag.code !== 'OK') {
+            this.repairCodeCounts.set(diag.code, (this.repairCodeCounts.get(diag.code) || 0) + 1);
+          }
+          if (upgradesSpanDiag && upgradesSpanDiag._aiCountedAs === 'ACCEPTED') {
+            this.stats.aiAccepted = Math.max(0, this.stats.aiAccepted - 1);
+            this.stats.aiRepaired++;
+            upgradesSpanDiag._aiCountedAs = 'REPAIRED';
+          }
+        } else {
+          this.stats.aiOpsTotal++;
+          const effectiveStatus =
+            diag.status === 'ACCEPTED' && forceAiRepaired ? 'REPAIRED' : diag.status;
+          if (effectiveStatus === 'ACCEPTED') this.stats.aiAccepted++;
+          else if (effectiveStatus === 'REPAIRED') this.stats.aiRepaired++;
+          else if (effectiveStatus === 'DROPPED') this.stats.aiDropped++;
+          Object.defineProperty(diag, '_aiCountedAs', {
+            value: effectiveStatus,
+            writable: true,
+            enumerable: false,
+          });
+          if (effectiveStatus !== 'ACCEPTED' && diag.code && diag.code !== 'OK') {
+            this.repairCodeCounts.set(diag.code, (this.repairCodeCounts.get(diag.code) || 0) + 1);
+          }
+        }
+      }
+
+      if (diag.status !== 'ACCEPTED' && diag.hintForLLM && !emergency) {
         const existing = this.repairHistogram.get(diag.code);
         if (existing) {
           existing.count++;
@@ -925,7 +1088,15 @@
 
     _processLexedItem(item) {
       this.stats.totalParsed++;
+      this.stats.jsonAttempted++;
+      const rawLexNotes = Array.isArray(item.lexNotes) ? item.lexNotes : [];
+      const hasFenceStrip = rawLexNotes.includes('LEX_FENCE_STRIPPED');
+      const hasSyntaxRepair = rawLexNotes.includes('LEX_JSON_REPAIRED');
+      if (hasFenceStrip) this.stats.lexFenceStripped++;
+
       if (!item.obj) {
+        this.stats.jsonParseFailed++;
+        this.stats.jsonWithAnyLexDefect++;
         this._recordDiagnostic({
           status: 'DROPPED',
           code: 'LEX_PARSE_FAILED',
@@ -936,7 +1107,19 @@
         return [];
       }
 
-      const { msg, notes } = this._normalizeMessage(item.obj, item.lexNotes || []);
+      if (hasSyntaxRepair) {
+        this.stats.jsonSyntaxRepaired++;
+      } else {
+        this.stats.jsonStrictOk++;
+      }
+      if (hasSyntaxRepair || hasFenceStrip) {
+        this.stats.jsonWithAnyLexDefect++;
+      }
+
+      const { msg, notes } = this._normalizeMessage(item.obj, rawLexNotes);
+      if (notes.includes('LEX_ALIAS_NORMALIZED')) {
+        this.stats.lexAliasNormalized++;
+      }
       const commits = [];
 
       // Control operations
@@ -1117,7 +1300,9 @@
       }
 
       // Rule: No double consecutive gap -> insert a synthetic ground island first!
+      let doubleGapSeparated = false;
       if (kind === 'gap' && prev && prev.kind === 'gap') {
+        doubleGapSeparated = true;
         const islandW = 3;
         const islandY = clamp(this.preGapY || 2, 2, 5);
         const islandStart = this.cursorX;
@@ -1153,6 +1338,7 @@
           action: `INSERT_ISLAND(x=${islandStart}, w=${islandW}, y=${islandY})`,
           resolved: [islandEntity],
           hintForLLM: '禁止连续下发两个 gap；已在两坑间自动插入 3 格过渡地面。',
+          nonPrimaryOp: true,
         });
         const batch = {
           span: this.lastCommittedMain,
@@ -1192,6 +1378,7 @@
           overlays: [],
           syntheticPreEntities,
           bridged: false,
+          hadSecondaryRepair: doubleGapSeparated,
         };
         return preCommits;
       }
@@ -1338,6 +1525,7 @@
         action: `${span.kind.toUpperCase()}(x=${span.startX}, w=${span.w}, y=${span.y})`,
         resolved: [mainEntity, ...span.syntheticPreEntities],
         hintForLLM: span.hints.join(' '),
+        forceAiRepaired: Boolean(span.hadSecondaryRepair),
       });
       diagnostics.push(mainDiag);
 
@@ -1419,6 +1607,8 @@
             action: `SYNTHESIZE_GAP_STEPPING_PLATFORMS(gapW=${span.w}, count=${synthesized.length})`,
             resolved: synthesized,
             hintForLLM: `裸坑宽度 w=${span.w} 超过单跳安全极限（${maxSafe} 格）；已在坑中自动架设单向垫脚板。宽坑请搭配 moving_platform 或 crumble_bridge。`,
+            nonPrimaryOp: true,
+            upgradesSpanDiag: mainDiag,
           });
           diagnostics.push(bridgeDiag);
         }

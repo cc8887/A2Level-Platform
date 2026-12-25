@@ -28,7 +28,9 @@
 
         <div class="action-group">
           <button id="btn-start-pause" class="btn-primary">▶ 开始卷轴</button>
-          <button id="btn-stall" class="btn-warn" title="暂停模型吐字 5 秒测试弹性降速与应急桥">⏸ 模拟断流 5s</button>
+          <button id="btn-god-flight" class="btn-god" title="飞行+无敌+自动巡航测试模式（快捷键 G），免操作防死专心测吞吐与容错">🛸 飞行无敌 (G)</button>
+          <button id="btn-stress-sweep" class="btn-sweep" title="打开多档卷轴速度压测面板，自动测出当前吞吐下 AI 能跟得上的最快速度">🏁 阶梯压测</button>
+          <button id="btn-stall" class="btn-warn" title="暂停模型吐字 5 秒测试弹性降速与应急桥">⏸ 断流 5s</button>
           <button id="btn-restart">↻ 重开</button>
           <button id="btn-mute">🔊 音效</button>
         </div>
@@ -69,22 +71,75 @@
 
           <div class="controls-bar">
             <div class="key-hints">
-              <span><span class="kbd">←</span><span class="kbd">→</span> / <span class="kbd">A</span><span class="kbd">D</span> 移动</span>
-              <span><span class="kbd">Space</span> / <span class="kbd">W</span> / <span class="kbd">↑</span> 跳跃（长按高跳）</span>
-              <span><span class="kbd">Q</span> / <span class="kbd">X</span> / <span class="kbd">Shift</span> 火球</span>
+              <span><span class="kbd">WASD</span> / <span class="kbd">↑↓←→</span> 移动/飞行</span>
+              <span><span class="kbd">Space</span> 跳跃</span>
+              <span><span class="kbd">G</span> 飞行无敌</span>
+              <span><span class="kbd">Q</span> 火球</span>
               <span><span class="kbd">R</span> 重开</span>
             </div>
             <div class="sliders">
               <label class="slider-item">
                 卷轴倍率
-                <input id="slider-scroll" type="range" min="0.5" max="1.8" step="0.1" value="1.0" />
-                <span id="val-scroll" class="slider-val">1.0x</span>
+                <input id="slider-scroll" type="range" min="0.4" max="4.0" step="0.1" value="1.0" />
+                <span id="val-scroll" class="slider-val">1.0x (2.5格/s)</span>
+              </label>
+              <label class="slider-item strict-toggle" title="禁用缓冲跌破 8 格时的 0.45x 弹性降速，以严格恒定速度压测 AI 生成上限">
+                <input id="chk-strict-scroll" type="checkbox" /> 恒速压测
               </label>
               <label class="slider-item">
                 Mock吐字
                 <input id="slider-tps" type="range" min="20" max="200" step="10" value="95" />
                 <span id="val-tps" class="slider-val">95/s</span>
               </label>
+            </div>
+          </div>
+
+          <div id="sweep-panel" class="sweep-panel">
+            <div class="sweep-head">
+              <div class="sweep-title-row">
+                <span class="sweep-title">🏁 多档卷轴速度阶梯压测（自动开启飞行+无敌+恒速）</span>
+                <span id="sweep-status-pill" class="sweep-pill">就绪</span>
+              </div>
+              <div class="sweep-controls">
+                <label>
+                  速度梯队 (格/s)
+                  <input id="sweep-speeds" type="text" value="2.0,2.5,3.0,3.5,4.0,4.5,5.0" />
+                </label>
+                <label>
+                  每档时长(s)
+                  <input id="sweep-duration" type="number" min="6" max="45" value="14" />
+                </label>
+                <button id="btn-sweep-run" class="btn-primary">▶ 开始压测</button>
+                <button id="btn-sweep-stop" class="btn-warn" disabled>■ 停止</button>
+                <button id="btn-sweep-copy" disabled>📋 复制报告</button>
+                <button id="btn-sweep-close" title="收起压测面板">✕</button>
+              </div>
+            </div>
+
+            <div id="sweep-summary" class="sweep-summary">
+              点击「开始压测」将自动开启马里奥飞行无敌并按速度阶梯恒速推进，逐档统计吞吐、缓冲余量、应急桥触发次数、AI JSON 错误率及端侧兼容修复率。
+            </div>
+
+            <div class="sweep-table-wrap">
+              <table class="sweep-table">
+                <thead>
+                  <tr>
+                    <th>档位(格/s)</th>
+                    <th>AI产路(格/s)</th>
+                    <th>Decode</th>
+                    <th>TTFT</th>
+                    <th>最低缓冲</th>
+                    <th>净缓冲变化</th>
+                    <th>应急桥</th>
+                    <th>JSON错率</th>
+                    <th>端侧修复率</th>
+                    <th>结论</th>
+                  </tr>
+                </thead>
+                <tbody id="sweep-tbody">
+                  <tr><td colspan="10" class="sweep-empty">暂无压测记录</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -113,7 +168,18 @@
                 <div class="kpi-label">玩家状态</div>
                 <div id="kpi-player" class="kpi-value">小马里奥 · 4格 · 0分</div>
               </div>
+              <div class="kpi-card kpi-card-quality">
+                <div class="kpi-label">AI JSON 错误率（解析失败 / 语法瑕疵）</div>
+                <div id="kpi-json-err" class="kpi-value">0.0% / 0.0%</div>
+                <div id="kpi-json-sub" class="kpi-sub">共 0 条 · 严格合法 0 · 语法修复 0 · 失败 0</div>
+              </div>
+              <div class="kpi-card kpi-card-quality">
+                <div class="kpi-label">端侧兼容修复率（不含应急桥）</div>
+                <div id="kpi-repair-rate" class="kpi-value">0.0%</div>
+                <div id="kpi-repair-sub" class="kpi-sub">总介入 0.0% · 直通 0.0% · 0/0 条</div>
+              </div>
             </div>
+            <div id="kpi-top-repairs" class="top-repairs-bar"></div>
           </div>
 
           <div class="inspector-section">

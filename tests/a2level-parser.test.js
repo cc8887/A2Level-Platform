@@ -263,3 +263,71 @@ test('Emergency fallback bridge and LLM teach-back payload generation', () => {
   assert.ok(payload.recentRepairs.length >= 1, 'teach-back should summarize recent repair hints');
   assert.ok(payload.recentRepairs.some((r) => r.code === 'PIRANHA_NO_HOST_PIPE'));
 });
+
+test('Quality telemetry: accurate JSON error rates, client repair rates, truncated tail accounting, and emergency bridge exclusion', () => {
+  const rt = new A2LevelRuntime();
+  // 1) Clean valid JSON + clean semantic op -> strict OK, accepted
+  // 2) Clean valid JSON + semantic repair (standalone piranha) -> strict OK, repaired
+  // 3) Single-quoted trailing-comma JSON (syntax repaired) -> syntax error (recovered), repaired
+  // 4) Unparseable broken JSON -> hard parse failed, dropped
+  // 5) Truncated JSON tail at flush -> hard parse failed, dropped
+  collectAll(rt, [
+    '{"op":"terrain","kind":"ground","w":8,"y":2}\n',
+    '{"op":"enemy","kind":"piranha","dx":4}\n',
+    "{'op':'enemy','kind':'goomba','dx':2,'y':2,}\n",
+    '{op: "terrain", broken::: }\n',
+    '{"op":"terrain","kind":"ground","w":',
+  ]);
+
+  // Trigger an emergency bridge — must NOT pollute AI op / JSON error metrics
+  rt.injectEmergencyBridge(6);
+
+  const q = rt.getQualityMetrics(5);
+  assert.equal(q.jsonAttempted, 5, 'should count all 5 JSON objects including truncated tail');
+  assert.equal(q.jsonStrictOk, 2, 'only first 2 were strict JSON.parse valid');
+  assert.equal(q.jsonSyntaxRepaired, 1, 'line 3 required tolerant JSON syntax repair');
+  assert.equal(q.jsonParseFailed, 2, 'lines 4 & 5 failed JSON parsing');
+  assert.equal(q.jsonParseErrorRate, 0.4, '2/5 = 40% hard JSON parse error rate');
+  assert.equal(q.jsonSyntaxErrorRate, 0.6, '3/5 = 60% strict JSON syntax error rate');
+
+  assert.equal(q.aiOpsTotal, 5, 'emergency bridge excluded from aiOpsTotal');
+  assert.equal(q.aiAccepted + q.aiRepaired + q.aiDropped, q.aiOpsTotal);
+  assert.equal(q.aiAccepted, 1);
+  assert.equal(q.aiRepaired, 2);
+  assert.equal(q.aiDropped, 2);
+  assert.equal(q.fallbacks, 1);
+  assert.equal(q.clientRepairRate, 0.4, '2/5 = 40% client compatibility repair rate');
+  assert.equal(q.clientInterventionRate, 0.8, '4/5 = 80% total client intervention rate');
+  assert.equal(q.directAcceptRate, 0.2, '1/5 = 20% direct accept rate');
+  assert.ok(q.topRepairCodes.some((r) => r.code === 'LEX_PARSE_FAILED'));
+  assert.ok(q.topRepairCodes.some((r) => r.code === 'PIRANHA_NO_HOST_PIPE'));
+});
+
+test('Quality telemetry: secondary span repairs (double gap & bare wide gap) keep 1:1 aiOpsTotal and support per-stage delta', () => {
+  const rt = new A2LevelRuntime();
+  collectAll(rt, [
+    '{"op":"terrain","kind":"gap","w":3}\n',
+    '{"op":"terrain","kind":"gap","w":3}\n', // triggers DOUBLE_GAP_SEPARATED
+  ]);
+
+  const snap1 = rt.getStatsSnapshot();
+  const q1 = rt.getQualityMetrics();
+  assert.equal(q1.aiOpsTotal, 2, 'double gap should still count as 2 AI ops, not 3');
+  assert.equal(q1.aiAccepted, 1);
+  assert.equal(q1.aiRepaired, 1);
+  assert.equal(q1.clientRepairRate, 0.5);
+
+  // Stage 2: bare wide gap w=7 (triggers UNREACHABLE_AUTO_BRIDGED) + clean ground
+  collectAll(rt, [
+    '{"op":"terrain","kind":"ground","w":6,"y":2}\n',
+    '{"op":"terrain","kind":"gap","w":7}\n',
+    '{"op":"terrain","kind":"ground","w":6,"y":2}\n',
+  ]);
+  const snap2 = rt.getStatsSnapshot();
+  const delta = A2LevelRuntime.computeQualityDelta(snap1, snap2);
+  assert.equal(delta.aiOpsTotal, 3, 'stage 2 had 3 AI ops');
+  assert.equal(delta.aiAccepted, 2);
+  assert.equal(delta.aiRepaired, 1, 'bare wide gap upgrades from ACCEPTED to REPAIRED');
+  assert.equal(delta.aiDropped, 0);
+});
+

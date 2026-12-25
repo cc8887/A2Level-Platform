@@ -255,6 +255,7 @@
       this.onDiagnostic = options.onDiagnostic || null;
       this.onUpstreamEvent = options.onUpstreamEvent || null;
       this.onGameEvent = options.onGameEvent || null;
+      this.onSweepUpdate = options.onSweepUpdate || null;
 
       this.runtime = new root.A2LevelParser.A2LevelRuntime({
         initialRunwayWidth: 12,
@@ -283,7 +284,33 @@
       this.measuredTps = 0;
       this.lastTtftMs = 0;
 
+      // Test & stress-benchmark controls
+      this.godFlightMode = false;
+      this.strictScroll = false;
+      this.lockBaseScrollSpeed = false;
+      this.overrideScrollSpeed = null; // tiles/s when actively sweeping
+      this.totalEmergencyTiles = 0;
+      this.recentBeatHistory = []; // rolling beat metrics { tokens, aiTiles, decodeTps, ttftMs, totalMs }
+
+      this.sweep = this._createEmptySweep();
+
       this._initPhaser();
+    }
+
+    _createEmptySweep() {
+      return {
+        active: false,
+        phase: 'idle', // 'idle' | 'warmup' | 'testing' | 'refill' | 'completed' | 'stopped'
+        speeds: [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0],
+        stageDurationSec: 15,
+        stageIndex: -1,
+        phaseElapsedSec: 0,
+        currentStage: null,
+        results: [],
+        summary: null,
+        startedAt: 0,
+        finishedAt: 0,
+      };
     }
 
     getActiveDirector() {
@@ -313,7 +340,32 @@
     }
 
     setScrollMultiplier(mult) {
-      this.userScrollMultiplier = Math.max(0.4, Math.min(2.0, Number(mult) || 1.0));
+      this.userScrollMultiplier = Math.max(0.4, Math.min(4.0, Number(mult) || 1.0));
+    }
+
+    setGodFlightMode(enabled) {
+      const next = !!enabled;
+      if (this.godFlightMode === next) return this.godFlightMode;
+      this.godFlightMode = next;
+      if (this.scene && this.scene.ready && this.scene._applyGodFlightState) {
+        this.scene._applyGodFlightState(next, true);
+      }
+      if (this.onGameEvent) {
+        this.onGameEvent({ type: 'godFlightChanged', enabled: next });
+      }
+      return this.godFlightMode;
+    }
+
+    toggleGodFlightMode() {
+      return this.setGodFlightMode(!this.godFlightMode);
+    }
+
+    setStrictScroll(enabled) {
+      this.strictScroll = !!enabled;
+      if (this.onGameEvent) {
+        this.onGameEvent({ type: 'strictScrollChanged', enabled: this.strictScroll });
+      }
+      return this.strictScroll;
     }
 
     setMockTokensPerSec(tps) {
@@ -353,12 +405,21 @@
       this.runtime.flush(true);
     }
 
-    restart() {
+    restart(options = {}) {
+      if (!options.preserveSweep && this.sweep.active) {
+        this.stopScrollSpeedSweep(true);
+      }
       this.mockDirector.reset();
       this.llmDirector.reset();
       this.pendingBatches = [];
       this.paused = false;
       this.lastError = '';
+      this.totalEmergencyTiles = 0;
+      if (!options.preserveSweep) {
+        this.overrideScrollSpeed = null;
+        this.lockBaseScrollSpeed = false;
+        this.recentBeatHistory = [];
+      }
       this.runtime.reset(12, 2);
       if (this.scene) {
         this.scene.scene.restart();
@@ -369,6 +430,309 @@
       if (this.scene && this.scene.beginAutoScroll) {
         this.scene.beginAutoScroll();
       }
+    }
+
+    /**
+     * Automated Multi-Speed Scroll Stress Sweep:
+     * Auto-enables God-Flight + Invincible + Strict Constant Scroll, warms up the buffer,
+     * then tests each scroll speed sequentially to find the exact maximum sustainable scroll speed.
+     */
+    startScrollSpeedSweep(options = {}) {
+      const speeds = Array.isArray(options.speeds) && options.speeds.length
+        ? options.speeds.map((s) => Number(s)).filter((s) => Number.isFinite(s) && s > 0)
+        : [2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0];
+      const stageDurationSec = Math.max(5, Math.min(60, Number(options.stageDurationSec) || 14));
+
+      this.setGodFlightMode(true);
+      this.setStrictScroll(true);
+      this.lockBaseScrollSpeed = true;
+      this.overrideScrollSpeed = speeds[0];
+      this.recentBeatHistory = [];
+
+      this.sweep = {
+        active: true,
+        phase: 'warmup',
+        speeds,
+        stageDurationSec,
+        stageIndex: 0,
+        phaseElapsedSec: 0,
+        currentStage: null,
+        results: [],
+        summary: null,
+        startedAt: Date.now(),
+        finishedAt: 0,
+      };
+
+      if (this.paused) this.togglePause();
+
+      if (this.scene && this.scene.gameOver) {
+        this.restart({ preserveSweep: true });
+      } else if (this.scene && !this.scene.runActive) {
+        this.scene.beginAutoScroll();
+      } else if (this.scene && this.scene.ready) {
+        this.scene._requestMoreTrackIfNeeded(false);
+      }
+
+      this._notifySweepUpdate();
+      return this.getSweepSnapshot();
+    }
+
+    stopScrollSpeedSweep(aborted = true) {
+      if (!this.sweep.active) return this.getSweepSnapshot();
+      this.sweep.active = false;
+      this.sweep.phase = aborted ? 'stopped' : 'completed';
+      this.sweep.finishedAt = Date.now();
+      this.sweep.currentStage = null;
+      this.overrideScrollSpeed = null;
+      this.lockBaseScrollSpeed = false;
+      this.sweep.summary = this._computeSweepSummary();
+      this._notifySweepUpdate();
+      return this.getSweepSnapshot();
+    }
+
+    getSweepSnapshot() {
+      const s = this.sweep;
+      const cs = s.currentStage;
+      return {
+        active: s.active,
+        phase: s.phase,
+        speeds: [...s.speeds],
+        stageDurationSec: s.stageDurationSec,
+        stageIndex: s.stageIndex,
+        totalStages: s.speeds.length,
+        phaseElapsedSec: Number(s.phaseElapsedSec.toFixed(1)),
+        currentSpeed: s.stageIndex >= 0 && s.stageIndex < s.speeds.length ? s.speeds[s.stageIndex] : null,
+        currentStage: cs
+          ? {
+              targetSpeed: cs.targetSpeed,
+              elapsedSec: Number(cs.elapsedSec.toFixed(1)),
+              durationSec: s.stageDurationSec,
+              minBufferTiles: Number(cs.minBufferTiles.toFixed(1)),
+              endBufferTiles: Number(cs.endBufferTiles.toFixed(1)),
+              emergencyBridges: cs.emergencyBridges,
+              starvationSec: Number(cs.starvationSec.toFixed(1)),
+              beatsCompleted: cs.beatMetrics.length,
+            }
+          : null,
+        results: s.results.map((r) => Object.assign({}, r)),
+        summary: s.summary ? Object.assign({}, s.summary) : null,
+      };
+    }
+
+    _notifySweepUpdate() {
+      if (this.onSweepUpdate) {
+        this.onSweepUpdate(this.getSweepSnapshot());
+      }
+    }
+
+    _onBeatCompleted(info, aiTiles) {
+      const rec = {
+        tokens: info && info.tokens ? info.tokens : 0,
+        aiTiles: Math.max(0, aiTiles || 0),
+        decodeTps: info && info.decodeTps ? info.decodeTps : this.measuredTps || 0,
+        ttftMs: info && info.ttftMs ? info.ttftMs : this.lastTtftMs || 0,
+        totalMs: info && info.totalMs ? info.totalMs : 0,
+      };
+      this.recentBeatHistory.push(rec);
+      if (this.recentBeatHistory.length > 40) this.recentBeatHistory.shift();
+
+      if (this.sweep.active && this.sweep.phase === 'testing' && this.sweep.currentStage) {
+        this.sweep.currentStage.beatMetrics.push(rec);
+      }
+    }
+
+    _recordSweepEmergency(tilesAdded = 6) {
+      this.totalEmergencyTiles += tilesAdded;
+      if (this.sweep.active && this.sweep.phase === 'testing' && this.sweep.currentStage) {
+        this.sweep.currentStage.emergencyBridges++;
+        this.sweep.currentStage.emergencyTiles += tilesAdded;
+      }
+    }
+
+    _beginSweepStage(camRightTile, bufferTiles) {
+      const targetSpeed = this.sweep.speeds[this.sweep.stageIndex];
+      this.overrideScrollSpeed = targetSpeed;
+      this.sweep.phase = 'testing';
+      this.sweep.phaseElapsedSec = 0;
+      this.sweep.currentStage = {
+        targetSpeed,
+        elapsedSec: 0,
+        startCursorX: this.runtime.cursorX,
+        startCamRightX: camRightTile,
+        startBufferTiles: bufferTiles,
+        minBufferTiles: bufferTiles,
+        endBufferTiles: bufferTiles,
+        starvationSec: 0,
+        emergencyBridges: 0,
+        emergencyTiles: 0,
+        statsBefore: this.runtime.getStatsSnapshot(),
+        beatMetrics: [],
+      };
+      if (this.scene && this.scene._showBanner) {
+        this.scene._showBanner(
+          `压测 [${this.sweep.stageIndex + 1}/${this.sweep.speeds.length}] · ${targetSpeed.toFixed(1)} 格/s`,
+          '#38f6ff'
+        );
+      }
+      this._notifySweepUpdate();
+    }
+
+    _finishSweepStage(camRightTile) {
+      const st = this.sweep.currentStage;
+      if (!st) return;
+
+      const elapsed = Math.max(0.1, st.elapsedSec);
+      const consumedTiles = Math.max(0, camRightTile - st.startCamRightX);
+      const aiGeneratedTiles = Math.max(0, this.runtime.cursorX - st.startCursorX - st.emergencyTiles);
+      const netBufferDelta = st.endBufferTiles - st.startBufferTiles;
+      const genTilesPerSec = aiGeneratedTiles / elapsed;
+
+      const beats = st.beatMetrics;
+      const avgDecodeTps = beats.length
+        ? Math.round(beats.reduce((a, b) => a + b.decodeTps, 0) / beats.length)
+        : Math.round(this.measuredTps || 0);
+      const avgTtftMs = beats.length
+        ? Math.round(beats.reduce((a, b) => a + b.ttftMs, 0) / beats.length)
+        : Math.round(this.lastTtftMs || 0);
+      const stageTokens = beats.reduce((a, b) => a + b.tokens, 0);
+      const stageBeatTiles = beats.reduce((a, b) => a + b.aiTiles, 0);
+      const tokensPerTile = stageBeatTiles > 0 ? Number((stageTokens / stageBeatTiles).toFixed(1)) : 0;
+
+      const qDelta = root.A2LevelParser.A2LevelRuntime.computeQualityDelta(
+        st.statsBefore,
+        this.runtime.getStatsSnapshot()
+      );
+
+      let verdict = 'PASS';
+      if (st.emergencyBridges > 0) {
+        verdict = 'STARVED';
+      } else if (st.minBufferTiles < 5.0 || netBufferDelta < -4.5) {
+        verdict = 'MARGINAL';
+      }
+
+      this.sweep.results.push({
+        targetSpeed: st.targetSpeed,
+        durationSec: Number(elapsed.toFixed(1)),
+        consumedTiles: Number(consumedTiles.toFixed(1)),
+        aiGeneratedTiles: Number(aiGeneratedTiles.toFixed(1)),
+        genTilesPerSec: Number(genTilesPerSec.toFixed(2)),
+        netBufferDelta: Number(netBufferDelta.toFixed(1)),
+        minBufferTiles: Number(st.minBufferTiles.toFixed(1)),
+        endBufferTiles: Number(st.endBufferTiles.toFixed(1)),
+        starvationSec: Number(st.starvationSec.toFixed(1)),
+        emergencyBridges: st.emergencyBridges,
+        avgDecodeTps,
+        avgTtftMs,
+        beatsCompleted: beats.length,
+        tokensPerTile,
+        jsonParseErrorRate: qDelta.jsonParseErrorRate,
+        jsonSyntaxErrorRate: qDelta.jsonSyntaxErrorRate,
+        clientRepairRate: qDelta.clientRepairRate,
+        clientInterventionRate: qDelta.clientInterventionRate,
+        aiOps: qDelta.aiOpsTotal,
+        verdict,
+      });
+
+      this.sweep.currentStage = null;
+      this.sweep.stageIndex++;
+
+      if (this.sweep.stageIndex >= this.sweep.speeds.length) {
+        this.stopScrollSpeedSweep(false);
+        if (this.scene && this.scene._showBanner) {
+          const best = this.sweep.summary && this.sweep.summary.maxSustainableSpeed;
+          this.scene._showBanner(
+            best ? `压测完成 · 最高稳态 ${best.toFixed(1)} 格/s` : '压测完成 · 查看报告',
+            '#34d399'
+          );
+        }
+      } else {
+        this.sweep.phase = 'refill';
+        this.sweep.phaseElapsedSec = 0;
+        this._notifySweepUpdate();
+      }
+    }
+
+    _tickSweep(dt, camRightTile, bufferTiles) {
+      if (!this.sweep.active) return;
+      this.sweep.phaseElapsedSec += dt;
+
+      if (this.sweep.phase === 'warmup') {
+        // Wait until first beat builds at least 15 tiles of buffer (cap 35s for cold LLM)
+        if (bufferTiles >= 15 || this.sweep.phaseElapsedSec >= 35) {
+          this._beginSweepStage(camRightTile, bufferTiles);
+        }
+        return;
+      }
+
+      if (this.sweep.phase === 'refill') {
+        // Refill buffer to >= 15 tiles between stages so each speed test starts cleanly (cap 14s)
+        if (bufferTiles >= 15 || this.sweep.phaseElapsedSec >= 14) {
+          this._beginSweepStage(camRightTile, bufferTiles);
+        }
+        return;
+      }
+
+      if (this.sweep.phase === 'testing' && this.sweep.currentStage) {
+        const st = this.sweep.currentStage;
+        st.elapsedSec += dt;
+        st.minBufferTiles = Math.min(st.minBufferTiles, bufferTiles);
+        st.endBufferTiles = bufferTiles;
+        if (bufferTiles < ELASTIC_WATERMARK) {
+          st.starvationSec += dt;
+        }
+        if (st.elapsedSec >= this.sweep.stageDurationSec) {
+          this._finishSweepStage(camRightTile);
+        }
+      }
+    }
+
+    _computeSweepSummary() {
+      const results = this.sweep.results;
+      const passStages = results.filter((r) => r.verdict === 'PASS');
+      const zeroFallbackStages = results.filter((r) => r.emergencyBridges === 0);
+      const maxSustainableSpeed = passStages.length
+        ? Math.max(...passStages.map((r) => r.targetSpeed))
+        : 0;
+      const maxZeroFallbackSpeed = zeroFallbackStages.length
+        ? Math.max(...zeroFallbackStages.map((r) => r.targetSpeed))
+        : 0;
+
+      const validBeats = this.recentBeatHistory.filter((b) => b.aiTiles > 0 && b.tokens > 0);
+      const totalTokens = validBeats.reduce((a, b) => a + b.tokens, 0);
+      const totalTiles = validBeats.reduce((a, b) => a + b.aiTiles, 0);
+      const avgTokPerTile = totalTiles > 0 ? Number((totalTokens / totalTiles).toFixed(2)) : 14.5;
+
+      const tpsSamples = validBeats.length
+        ? validBeats.map((b) => b.decodeTps)
+        : results.map((r) => r.avgDecodeTps).filter((v) => v > 0);
+      const avgDecodeTps = tpsSamples.length
+        ? Math.round(tpsSamples.reduce((a, b) => a + b, 0) / tpsSamples.length)
+        : Math.round(this.measuredTps || 0);
+
+      const ttftSamples = validBeats.length
+        ? validBeats.map((b) => b.ttftMs).filter((v) => v > 0)
+        : results.map((r) => r.avgTtftMs).filter((v) => v > 0);
+      const avgTtftMs = ttftSamples.length
+        ? Math.round(ttftSamples.reduce((a, b) => a + b, 0) / ttftSamples.length)
+        : Math.round(this.lastTtftMs || 0);
+
+      // Theoretical ceiling accounts for both pure decode rate and per-beat TTFT overhead (~25 tiles/beat)
+      const pureDecodeCeiling = avgTokPerTile > 0 ? Number((avgDecodeTps / avgTokPerTile).toFixed(2)) : 0;
+      const avgBeatTiles = validBeats.length ? totalTiles / validBeats.length : 25;
+      const avgBeatTokens = validBeats.length ? totalTokens / validBeats.length : avgBeatTiles * avgTokPerTile;
+      const effectiveBeatSec = (avgTtftMs / 1000) + (avgDecodeTps > 0 ? avgBeatTokens / avgDecodeTps : 0);
+      const effectiveCeiling = effectiveBeatSec > 0 ? Number((avgBeatTiles / effectiveBeatSec).toFixed(2)) : 0;
+
+      return {
+        maxSustainableSpeed,
+        maxZeroFallbackSpeed,
+        avgDecodeTps,
+        avgTtftMs,
+        avgTokPerTile,
+        pureDecodeCeiling,
+        effectiveCeiling,
+        overallQuality: this.runtime.getQualityMetrics(5),
+      };
     }
 
     _handleCommitBatch(batch) {
@@ -551,16 +915,24 @@
             fireJ: Phaser.Input.Keyboard.KeyCodes.J,
             shift: Phaser.Input.Keyboard.KeyCodes.SHIFT,
             restart: Phaser.Input.Keyboard.KeyCodes.R,
+            godMode: Phaser.Input.Keyboard.KeyCodes.G,
           });
 
           // Press Space / Right / D / W to launch the live streaming run!
           this.ready = true;
+          if (controller.godFlightMode) {
+            this._applyGodFlightState(true, false);
+          }
 
           // Drain any queued batches
           while (controller.pendingBatches.length > 0) {
             this.spawnBatch(controller.pendingBatches.shift());
           }
           this._drawFrontierOverlay();
+
+          if (controller.sweep.active) {
+            this.beginAutoScroll();
+          }
         }
 
         _createAnimations() {
@@ -666,6 +1038,33 @@
             .setOrigin(1, 0)
             .setScrollFactor(0)
             .setDepth(20);
+
+          this.hudGodBadge = this.add
+            .text(16, 36, '🛸 GOD FLIGHT · INVINCIBLE (G)', {
+              fontFamily: '"Courier New", monospace',
+              fontSize: '12px',
+              fontStyle: 'bold',
+              color: '#06131f',
+              backgroundColor: '#5ef2ff',
+              padding: { x: 8, y: 3 },
+            })
+            .setScrollFactor(0)
+            .setDepth(21)
+            .setVisible(false);
+
+          this.hudSweepBanner = this.add
+            .text(VIEW_W / 2, 36, '', {
+              fontFamily: '"Courier New", monospace',
+              fontSize: '13px',
+              fontStyle: 'bold',
+              color: '#fde68a',
+              backgroundColor: 'rgba(15, 23, 42, 0.88)',
+              padding: { x: 10, y: 3 },
+            })
+            .setOrigin(0.5, 0)
+            .setScrollFactor(0)
+            .setDepth(21)
+            .setVisible(false);
 
           this.bannerText = this.add
             .text(VIEW_W / 2, 76, '', {
@@ -775,6 +1174,41 @@
           this.player.setMaxVelocity(RUN_SPEED * 1.15, 1250);
           this.player.facing = 1;
           this.player.anims.play('mario-idle');
+
+          // God-Flight invincible aura & wing visuals (hidden in normal play)
+          this.godAura = this.add.graphics().setDepth(5).setVisible(false);
+          this.godWing = this.add.image(this.player.x - 14, this.player.y - 26, 'wing-sprite')
+            .setScale(SCALE)
+            .setDepth(7)
+            .setVisible(false);
+        }
+
+        _applyGodFlightState(enabled, showBanner = true) {
+          if (!this.player || !this.player.body) return;
+          if (enabled) {
+            this.player.body.setAllowGravity(false);
+            this.player.setVelocity(0, 0);
+            this.player.setMaxVelocity(RUN_SPEED * 2.6, RUN_SPEED * 2.0);
+            if (this.godAura) this.godAura.setVisible(true);
+            if (this.godWing) this.godWing.setVisible(true);
+            if (this.hudGodBadge) this.hudGodBadge.setVisible(true);
+            if (showBanner && !controller.sweep.active) {
+              this._showBanner('🛸 飞行 + 无敌测试模式已开启', '#5ef2ff');
+            }
+          } else {
+            this.player.body.setAllowGravity(true);
+            this.player.setMaxVelocity(RUN_SPEED * 1.15, 1250);
+            this.player.clearTint();
+            if (this.godAura) {
+              this.godAura.clear();
+              this.godAura.setVisible(false);
+            }
+            if (this.godWing) this.godWing.setVisible(false);
+            if (this.hudGodBadge) this.hudGodBadge.setVisible(false);
+            if (showBanner) {
+              this._showBanner('恢复正常物理模式', '#cbd5e1');
+            }
+          }
         }
 
         _updatePlayerHitbox() {
@@ -791,21 +1225,23 @@
         }
 
         _setupCollisions() {
-          // Player vs Terrain
-          this.physics.add.collider(this.player, this.solidGroup);
-          this.physics.add.collider(this.player, this.brickGroup, (p, b) => this._onHitBrick(p, b));
-          this.physics.add.collider(this.player, this.mysteryGroup, (p, m) => this._onHitMystery(p, m));
-          this.physics.add.collider(this.player, this.oneWayGroup);
-          this.physics.add.collider(this.player, this.crumbleGroup, (p, c) => this._onStepCrumble(p, c));
-          this.physics.add.collider(this.player, this.movingGroup, (p, m) => this._onRideMoving(p, m));
-          this.physics.add.collider(this.player, this.springGroup, (p, s) => this._onTouchSpring(p, s));
+          const allowNormalCollision = () => !controller.godFlightMode;
+
+          // Player vs Terrain (pass-through when God-Flight test mode is active)
+          this.physics.add.collider(this.player, this.solidGroup, null, allowNormalCollision);
+          this.physics.add.collider(this.player, this.brickGroup, (p, b) => this._onHitBrick(p, b), allowNormalCollision);
+          this.physics.add.collider(this.player, this.mysteryGroup, (p, m) => this._onHitMystery(p, m), allowNormalCollision);
+          this.physics.add.collider(this.player, this.oneWayGroup, null, allowNormalCollision);
+          this.physics.add.collider(this.player, this.crumbleGroup, (p, c) => this._onStepCrumble(p, c), allowNormalCollision);
+          this.physics.add.collider(this.player, this.movingGroup, (p, m) => this._onRideMoving(p, m), allowNormalCollision);
+          this.physics.add.collider(this.player, this.springGroup, (p, s) => this._onTouchSpring(p, s), allowNormalCollision);
 
           // Player vs Collectibles / Powerups / Enemies / Hazards
           this.physics.add.overlap(this.player, this.coinGroup, (p, c) => this._onCollectCoin(c));
           this.physics.add.overlap(this.player, this.powerupGroup, (p, item) => this._onCollectPowerup(item));
-          this.physics.add.overlap(this.player, this.enemyGroup, (p, e) => this._onPlayerEnemyOverlap(p, e));
-          this.physics.add.overlap(this.player, this.shellGroup, (p, s) => this._onPlayerShellOverlap(p, s));
-          this.physics.add.overlap(this.player, this.hazardGroup, (p, h) => this._onPlayerHazard(h));
+          this.physics.add.overlap(this.player, this.enemyGroup, (p, e) => this._onPlayerEnemyOverlap(p, e), allowNormalCollision);
+          this.physics.add.overlap(this.player, this.shellGroup, (p, s) => this._onPlayerShellOverlap(p, s), allowNormalCollision);
+          this.physics.add.overlap(this.player, this.hazardGroup, (p, h) => this._onPlayerHazard(h), allowNormalCollision);
 
           // Enemies & Powerups vs Terrain
           const worldSolids = [this.solidGroup, this.brickGroup, this.mysteryGroup, this.oneWayGroup, this.crumbleGroup];
@@ -827,7 +1263,10 @@
           this.runActive = true;
           this.startPrompt.setVisible(false);
           this._syncBgm();
-          this._showBanner('STREAMING WORLD...', '#38f6ff');
+          this._showBanner(
+            controller.sweep.active ? '🏁 启动多档卷轴压测 · 预热缓冲中...' : 'STREAMING WORLD...',
+            '#38f6ff'
+          );
           this._requestMoreTrackIfNeeded(true);
           if (controller.onGameEvent) controller.onGameEvent({ type: 'started' });
         }
@@ -838,10 +1277,10 @@
             this.cameras.main.setBackgroundColor(patch.theme === 'underground' ? 0x0b0f1e : 0x6b8cff);
             this._syncBgm();
           }
-          if (patch.scrollSpeed !== undefined) {
+          if (patch.scrollSpeed !== undefined && !controller.lockBaseScrollSpeed) {
             this.baseScrollSpeed = patch.scrollSpeed;
           }
-          if (patch.banner) {
+          if (patch.banner && !controller.sweep.active) {
             this._showBanner(patch.banner);
           }
         }
@@ -1653,7 +2092,7 @@
         }
 
         _damagePlayer(reason) {
-          if (this.gameOver || this.time.now < this.invulnerableUntil) return;
+          if (this.gameOver || controller.godFlightMode || this.time.now < this.invulnerableUntil) return;
           this.recentHits++;
           if (this.playerState > 0) {
             this.playerState--;
@@ -1676,7 +2115,7 @@
         }
 
         _triggerGameOver(reason) {
-          if (this.gameOver) return;
+          if (this.gameOver || controller.godFlightMode) return;
           this.gameOver = true;
           this.runActive = false;
           if (this.bgmOverworld) this.bgmOverworld.stop();
@@ -1730,6 +2169,37 @@
           }
         }
 
+        _updateGodFlightVisuals() {
+          if (!this.godAura || !this.godWing) return;
+          if (!controller.godFlightMode) {
+            if (this.godAura.visible) {
+              this.godAura.clear();
+              this.godAura.setVisible(false);
+            }
+            if (this.godWing.visible) this.godWing.setVisible(false);
+            return;
+          }
+          const cx = this.player.x;
+          const cy = this.player.y - (this.playerState > 0 ? 44 : 24);
+          const pulse = 0.55 + 0.35 * Math.sin(this.elapsedTime * 7.5);
+          const rOuter = (this.playerState > 0 ? 38 : 28) + Math.sin(this.elapsedTime * 5) * 3;
+          this.godAura.setVisible(true);
+          this.godAura.clear();
+          this.godAura.fillStyle(0x38f6ff, 0.14 * pulse);
+          this.godAura.fillCircle(cx, cy, rOuter);
+          this.godAura.lineStyle(3, 0x5ef2ff, 0.85 * pulse);
+          this.godAura.strokeCircle(cx, cy, rOuter);
+          this.godAura.lineStyle(2, 0xffe066, 0.75);
+          this.godAura.strokeCircle(cx, cy, rOuter - 6);
+
+          this.godWing.setVisible(true);
+          this.godWing.flipX = !this.player.flipX;
+          this.godWing.setPosition(
+            cx + (this.player.flipX ? 18 : -18),
+            cy - 4 + Math.sin(this.elapsedTime * 18) * 5
+          );
+        }
+
         // ---------------------------------------------------------------------
         // Main Frame Update Loop
         // ---------------------------------------------------------------------
@@ -1739,27 +2209,42 @@
           const dt = Math.min(0.05, delta / 1000);
           this.elapsedTime += dt;
 
-          if (Phaser.Input.Keyboard.JustDown(this.keys.restart)) {
+          const activeTag =
+            typeof document !== 'undefined' && document.activeElement
+              ? document.activeElement.tagName
+              : '';
+          const typingInField =
+            activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+
+          if (!typingInField && Phaser.Input.Keyboard.JustDown(this.keys.restart)) {
             controller.restart();
             return;
+          }
+
+          if (!typingInField && this.keys.godMode && Phaser.Input.Keyboard.JustDown(this.keys.godMode)) {
+            controller.toggleGodFlightMode();
           }
 
           if (this.gameOver) return;
 
           // Wait for player input before starting forced auto-scroll
-          const leftPressed = this.cursors.left.isDown || this.keys.left.isDown;
-          const rightPressed = this.cursors.right.isDown || this.keys.right.isDown;
-          const jumpDown = this.cursors.up.isDown || this.keys.up.isDown || this.keys.space.isDown;
+          const leftPressed = !typingInField && (this.cursors.left.isDown || this.keys.left.isDown);
+          const rightPressed = !typingInField && (this.cursors.right.isDown || this.keys.right.isDown);
+          const upPressed = !typingInField && (this.cursors.up.isDown || this.keys.up.isDown || this.keys.space.isDown);
+          const downPressed = !typingInField && (this.cursors.down.isDown || this.keys.down.isDown);
+          const jumpDown = upPressed;
           const fireJustPressed =
-            Phaser.Input.Keyboard.JustDown(this.keys.fireQ) ||
-            Phaser.Input.Keyboard.JustDown(this.keys.fireX) ||
-            Phaser.Input.Keyboard.JustDown(this.keys.fireJ) ||
-            Phaser.Input.Keyboard.JustDown(this.keys.shift);
+            !typingInField &&
+            (Phaser.Input.Keyboard.JustDown(this.keys.fireQ) ||
+              Phaser.Input.Keyboard.JustDown(this.keys.fireX) ||
+              Phaser.Input.Keyboard.JustDown(this.keys.fireJ) ||
+              Phaser.Input.Keyboard.JustDown(this.keys.shift));
 
           if (!this.runActive) {
-            if (rightPressed || jumpDown || leftPressed) {
+            if (controller.sweep.active || rightPressed || jumpDown || leftPressed) {
               this.beginAutoScroll();
             } else {
+              this._updateGodFlightVisuals();
               this._drawFrontierOverlay();
               this._emitTelemetryIfDue(time);
               return;
@@ -1768,30 +2253,56 @@
 
           // 1. Update Buffer Watermarks & Auto-Scroll Camera
           const cam = this.cameras.main;
-          const camRightTile = (cam.scrollX + VIEW_W) / TILE;
+          let camRightTile = (cam.scrollX + VIEW_W) / TILE;
           controller.runtime.setCameraRightX(camRightTile);
-          const bufferTiles = controller.runtime.cursorX - camRightTile;
+          let bufferTiles = controller.runtime.cursorX - camRightTile;
 
-          const desiredSpeed = this.baseScrollSpeed * controller.userScrollMultiplier;
-          if (bufferTiles < EMERGENCY_WATERMARK) {
+          const desiredSpeed =
+            controller.overrideScrollSpeed !== null
+              ? controller.overrideScrollSpeed
+              : this.baseScrollSpeed * controller.userScrollMultiplier;
+
+          const holdingForSweep =
+            controller.sweep.active &&
+            (controller.sweep.phase === 'warmup' || controller.sweep.phase === 'refill');
+
+          if (holdingForSweep) {
+            this.effectiveScrollSpeed = 0;
+            this.scrollStatus =
+              controller.sweep.phase === 'warmup' ? 'SWEEP · WARMING UP' : 'SWEEP · REFILLING';
+          } else if (bufferTiles < EMERGENCY_WATERMARK) {
             // Emergency fail-safe: client lays 6-tile safe bridge instantly so Mario never hits void!
             const { fallbackEvent } = controller.runtime.injectEmergencyBridge(6);
+            controller._recordSweepEmergency(6);
             if (controller.onUpstreamEvent) controller.onUpstreamEvent(fallbackEvent);
-            this.effectiveScrollSpeed = desiredSpeed * 0.45;
-            this.scrollStatus = 'EMERGENCY FALLBACK';
+            this.effectiveScrollSpeed = controller.strictScroll ? desiredSpeed : desiredSpeed * 0.45;
+            this.scrollStatus = controller.strictScroll
+              ? 'STARVED · STRICT BRIDGE'
+              : 'EMERGENCY FALLBACK';
           } else if (bufferTiles < ELASTIC_WATERMARK) {
-            this.effectiveScrollSpeed = desiredSpeed * 0.45;
-            this.scrollStatus = 'BUFFER LOW · SLOWING';
+            this.effectiveScrollSpeed = controller.strictScroll ? desiredSpeed : desiredSpeed * 0.45;
+            this.scrollStatus = controller.strictScroll
+              ? 'BUFFER LOW · STRICT'
+              : 'BUFFER LOW · SLOWING';
           } else {
             this.effectiveScrollSpeed = desiredSpeed;
             this.scrollStatus = controller.getActiveDirector().busy ? 'STREAMING AHEAD' : 'CRUISING';
           }
 
-          cam.scrollX += this.effectiveScrollSpeed * TILE * dt;
+          const camDeltaPx = this.effectiveScrollSpeed * TILE * dt;
+          cam.scrollX += camDeltaPx;
+          camRightTile = (cam.scrollX + VIEW_W) / TILE;
+          controller.runtime.setCameraRightX(camRightTile);
+          bufferTiles = controller.runtime.cursorX - camRightTile;
 
           // Trigger upstream needMoreTrack when below low watermark
           if (bufferTiles < LOW_WATERMARK) {
             this._requestMoreTrackIfNeeded(false);
+          }
+
+          // Tick automated multi-speed scroll stress sweep if running
+          if (controller.sweep.active) {
+            controller._tickSweep(dt, camRightTile, bufferTiles);
           }
 
           // 2. Update Moving Platforms, Piranhas, Paratroopas, Firebars
@@ -1802,83 +2313,134 @@
           this._updateEnemiesWakeAndPatrol(cam.scrollX + VIEW_W);
 
           // 3. Player Movement & Physics
-          const onGround = this.player.body.blocked.down || this.player.body.touching.down;
-          if (onGround) {
-            this.coyoteUntil = time + 95;
-          }
-          if (jumpDown && !this.jumpHeld) {
-            this.jumpBufferUntil = time + 115;
-          }
-          this.jumpHeld = jumpDown;
-
-          if (leftPressed) {
-            this.player.setVelocityX(-RUN_SPEED);
-            this.player.facing = -1;
-            this.player.flipX = true;
-          } else if (rightPressed) {
-            this.player.setVelocityX(RUN_SPEED);
-            this.player.facing = 1;
-            this.player.flipX = false;
-          } else {
-            // Smooth stop
-            this.player.setVelocityX(this.player.body.velocity.x * 0.72);
-            if (Math.abs(this.player.body.velocity.x) < 12) this.player.setVelocityX(0);
-          }
-
-          // Carry Mario on moving platform
-          if (this.player.ridingPlatform) {
-            const mp = this.movingPlatforms.find((m) => m.sprite === this.player.ridingPlatform);
-            if (mp && onGround) {
-              this.player.x += mp.dx;
-            }
-            this.player.ridingPlatform = null;
-          }
-
-          // Jump with Coyote Time + Jump Buffer
-          if (time < this.jumpBufferUntil && time < this.coyoteUntil) {
-            this.player.setVelocityY(JUMP_VEL);
-            this._playSfx('jump');
-            this.jumpBufferUntil = 0;
-            this.coyoteUntil = 0;
-          }
-          // Variable jump height cut on early release
-          if (!jumpDown && this.player.body.velocity.y < -260) {
-            this.player.setVelocityY(this.player.body.velocity.y * 0.82);
-          }
-
-          if (fireJustPressed) {
-            this._throwFireball();
-          }
-
-          // Player animations
           const prefix = this.playerState === 0 ? 'mario' : this.playerState === 1 ? 'big' : 'fire';
-          if (!onGround) {
-            this.player.anims.play(`${prefix}-jump`, true);
-          } else if (Math.abs(this.player.body.velocity.x) > 20) {
-            this.player.anims.play(`${prefix}-run`, true);
-          } else {
-            this.player.anims.play(`${prefix}-idle`, true);
-          }
 
-          // 4. Forced Auto-Scroll Left Wall Push & Crush Check + Right Screen Clamp
-          const minPlayerX = cam.scrollX + 20;
-          const maxPlayerX = Math.min(cam.scrollX + VIEW_W - 24, controller.runtime.cursorX * TILE - 18);
-          if (this.player.x < minPlayerX) {
-            if (this.player.body.blocked.right) {
-              this._triggerGameOver('被强制卷轴挤死在障碍前');
+          if (controller.godFlightMode) {
+            if (this.player.body.allowGravity) {
+              this.player.body.setAllowGravity(false);
+            }
+            const flySpeedX = Math.max(RUN_SPEED * 1.25, this.effectiveScrollSpeed * TILE * 1.45);
+            const flySpeedY = RUN_SPEED * 1.05;
+            const manualInput = leftPressed || rightPressed || upPressed || downPressed;
+
+            if (leftPressed) {
+              this.player.setVelocityX(-flySpeedX);
+              this.player.facing = -1;
+              this.player.flipX = true;
+            } else if (rightPressed) {
+              this.player.setVelocityX(flySpeedX);
+              this.player.facing = 1;
+              this.player.flipX = false;
+            } else {
+              this.player.setVelocityX(0);
+              this.player.facing = 1;
+              this.player.flipX = false;
+              // Hands-free cruise tracks the auto-scroll smoothly even at high stress-test speeds
+              const targetX = cam.scrollX + VIEW_W * 0.36;
+              this.player.x += camDeltaPx + (targetX - this.player.x) * Math.min(1, dt * 6);
+            }
+
+            if (upPressed) {
+              this.player.setVelocityY(-flySpeedY);
+            } else if (downPressed) {
+              this.player.setVelocityY(flySpeedY);
+            } else {
+              this.player.setVelocityY(0);
+              if (!manualInput) {
+                const targetY = gridY(6.2) + Math.sin(this.elapsedTime * 3.2) * 14;
+                this.player.y += (targetY - this.player.y) * Math.min(1, dt * 5);
+              }
+            }
+
+            if (fireJustPressed) {
+              this._throwFireball();
+            }
+
+            // Clamp safely inside visible sky — never crushed, never falls into abyss
+            const minFlyX = cam.scrollX + 28;
+            const maxFlyX = Math.min(cam.scrollX + VIEW_W - 28, Math.max(minFlyX, controller.runtime.cursorX * TILE - 18));
+            this.player.x = Phaser.Math.Clamp(this.player.x, minFlyX, maxFlyX);
+            this.player.y = Phaser.Math.Clamp(this.player.y, TILE * 2.0, VIEW_H - TILE * 1.1);
+            this.player.anims.play(`${prefix}-jump`, true);
+            this._updateGodFlightVisuals();
+          } else {
+            const onGround = this.player.body.blocked.down || this.player.body.touching.down;
+            if (onGround) {
+              this.coyoteUntil = time + 95;
+            }
+            if (jumpDown && !this.jumpHeld) {
+              this.jumpBufferUntil = time + 115;
+            }
+            this.jumpHeld = jumpDown;
+
+            if (leftPressed) {
+              this.player.setVelocityX(-RUN_SPEED);
+              this.player.facing = -1;
+              this.player.flipX = true;
+            } else if (rightPressed) {
+              this.player.setVelocityX(RUN_SPEED);
+              this.player.facing = 1;
+              this.player.flipX = false;
+            } else {
+              // Smooth stop
+              this.player.setVelocityX(this.player.body.velocity.x * 0.72);
+              if (Math.abs(this.player.body.velocity.x) < 12) this.player.setVelocityX(0);
+            }
+
+            // Carry Mario on moving platform
+            if (this.player.ridingPlatform) {
+              const mp = this.movingPlatforms.find((m) => m.sprite === this.player.ridingPlatform);
+              if (mp && onGround) {
+                this.player.x += mp.dx;
+              }
+              this.player.ridingPlatform = null;
+            }
+
+            // Jump with Coyote Time + Jump Buffer
+            if (time < this.jumpBufferUntil && time < this.coyoteUntil) {
+              this.player.setVelocityY(JUMP_VEL);
+              this._playSfx('jump');
+              this.jumpBufferUntil = 0;
+              this.coyoteUntil = 0;
+            }
+            // Variable jump height cut on early release
+            if (!jumpDown && this.player.body.velocity.y < -260) {
+              this.player.setVelocityY(this.player.body.velocity.y * 0.82);
+            }
+
+            if (fireJustPressed) {
+              this._throwFireball();
+            }
+
+            // Player animations
+            if (!onGround) {
+              this.player.anims.play(`${prefix}-jump`, true);
+            } else if (Math.abs(this.player.body.velocity.x) > 20) {
+              this.player.anims.play(`${prefix}-run`, true);
+            } else {
+              this.player.anims.play(`${prefix}-idle`, true);
+            }
+
+            // 4. Forced Auto-Scroll Left Wall Push & Crush Check + Right Screen Clamp
+            const minPlayerX = cam.scrollX + 20;
+            const maxPlayerX = Math.min(cam.scrollX + VIEW_W - 24, controller.runtime.cursorX * TILE - 18);
+            if (this.player.x < minPlayerX) {
+              if (this.player.body.blocked.right) {
+                this._triggerGameOver('被强制卷轴挤死在障碍前');
+                return;
+              }
+              this.player.x = minPlayerX;
+            }
+            if (this.player.x > maxPlayerX) {
+              this.player.x = maxPlayerX;
+              if (this.player.body.velocity.x > 0) this.player.setVelocityX(0);
+            }
+
+            // Pitfall check
+            if (this.player.y > VIEW_H + 56) {
+              this._triggerGameOver('跌入深渊');
               return;
             }
-            this.player.x = minPlayerX;
-          }
-          if (this.player.x > maxPlayerX) {
-            this.player.x = maxPlayerX;
-            if (this.player.body.velocity.x > 0) this.player.setVelocityX(0);
-          }
-
-          // Pitfall check
-          if (this.player.y > VIEW_H + 56) {
-            this._triggerGameOver('跌入深渊');
-            return;
           }
 
           // 5. Update Frontier Visuals, HUD, GC, and Telemetry
@@ -2068,6 +2630,35 @@
               ? '#ffb74d'
               : '#5ef2ff';
           this.hudStatus.setText(`${this.scrollStatus} · BUF ${bufStr}t`).setColor(color);
+
+          if (this.hudGodBadge) {
+            this.hudGodBadge.setVisible(controller.godFlightMode);
+          }
+          if (this.hudSweepBanner) {
+            const sw = controller.sweep;
+            if (sw.active) {
+              const idx = Math.min(sw.stageIndex + 1, sw.speeds.length);
+              const spd = sw.speeds[Math.min(sw.stageIndex, sw.speeds.length - 1)];
+              if (sw.phase === 'warmup') {
+                this.hudSweepBanner
+                  .setText(`🏁 压测预热中 · 等待缓冲 ≥15格 (${sw.phaseElapsedSec.toFixed(0)}s)`)
+                  .setVisible(true);
+              } else if (sw.phase === 'refill') {
+                this.hudSweepBanner
+                  .setText(`🏁 档位切换 · 缓冲回充至 ≥15格 (下一档 ${spd.toFixed(1)} 格/s)`)
+                  .setVisible(true);
+              } else if (sw.currentStage) {
+                const remain = Math.max(0, sw.stageDurationSec - sw.currentStage.elapsedSec).toFixed(0);
+                this.hudSweepBanner
+                  .setText(
+                    `🏁 阶梯压测 [${idx}/${sw.speeds.length}] · ${spd.toFixed(1)} 格/s · 剩余 ${remain}s · 应急桥 ${sw.currentStage.emergencyBridges}`
+                  )
+                  .setVisible(true);
+              }
+            } else {
+              this.hudSweepBanner.setVisible(false);
+            }
+          }
         }
 
         _requestMoreTrackIfNeeded(force) {
@@ -2088,6 +2679,9 @@
           const payload = controller.runtime.buildNeedMoreTrackPayload();
           if (controller.onUpstreamEvent) controller.onUpstreamEvent(payload);
 
+          const beatStartCursorX = controller.runtime.cursorX;
+          const beatStartEmergencyTiles = controller.totalEmergencyTiles;
+
           director.requestNextBeat(payload, {
             onTokenChunk: (chunk, tps, ttftMs) => {
               controller.measuredTps = tps || 0;
@@ -2104,6 +2698,11 @@
               if (info && info.decodeTps) controller.measuredTps = info.decodeTps;
               if (info && info.ttftMs) controller.lastTtftMs = info.ttftMs;
               controller.runtime.flush(true);
+              const aiTiles = Math.max(
+                0,
+                controller.runtime.cursorX - beatStartCursorX - (controller.totalEmergencyTiles - beatStartEmergencyTiles)
+              );
+              controller._onBeatCompleted(info, aiTiles);
               this.recentHits = Math.max(0, this.recentHits - 1);
             },
             onError: (err) => {
@@ -2198,6 +2797,10 @@
             runActive: this.runActive,
             gameOver: this.gameOver,
             paused: controller.paused,
+            godFlightMode: controller.godFlightMode,
+            strictScroll: controller.strictScroll,
+            baseScrollSpeed: Number(this.baseScrollSpeed.toFixed(2)),
+            userScrollMultiplier: controller.userScrollMultiplier,
             score: this.score,
             coins: this.coins,
             distTiles: Math.max(0, Math.floor(this.player.x / TILE)),
@@ -2210,6 +2813,8 @@
             directorBusy: controller.getActiveDirector().busy,
             stalled: controller.getActiveDirector().isStalled(),
             stats: Object.assign({}, controller.runtime.stats),
+            quality: controller.runtime.getQualityMetrics(5),
+            sweep: controller.getSweepSnapshot(),
             teachBack: controller.runtime.getTeachBackSummary(3),
             lastError: controller.lastError,
           });

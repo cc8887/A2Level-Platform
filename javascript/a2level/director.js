@@ -307,7 +307,22 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
 
           if (pos >= fullText.length) {
             this.busy = false;
-            if (onComplete) onComplete({ beatIndex: this.beatIndex, chars: charsSent });
+            const totalMs = Math.max(1, Date.now() - startTime);
+            const tokens = Math.max(1, Math.round(charsSent / 3.8));
+            const decodeSec = Math.max(0.05, (totalMs - this.ttftMs) / 1000);
+            const decodeTps = Math.round(tokens / decodeSec);
+            this.measuredTps = decodeTps;
+            this.lastTtftMs = this.ttftMs;
+            if (onComplete) {
+              onComplete({
+                beatIndex: this.beatIndex,
+                chars: charsSent,
+                tokens,
+                ttftMs: this.ttftMs,
+                decodeTps,
+                totalMs,
+              });
+            }
             return;
           }
 
@@ -317,9 +332,10 @@ Design ONE coherent playable beat (~22-30 tiles total) ending with beatEnd. Resp
 
           const elapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000);
           this.measuredTps = Math.round(charsSent / 3.8 / elapsedSec);
+          this.lastTtftMs = this.ttftMs;
 
           try {
-            if (onTokenChunk) onTokenChunk(slice, this.measuredTps);
+            if (onTokenChunk) onTokenChunk(slice, this.measuredTps, this.ttftMs);
           } catch (err) {
             this.busy = false;
             if (onError) onError(err);
