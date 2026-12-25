@@ -160,7 +160,7 @@ node scripts/stress_scroll_bench.mjs ^
 
 ---
 
-## 五、公网静态托管部署（GitHub Pages / Cloud Run）
+## 五、公网静态托管部署（Cloud Run / 静态托管）
 
-- **GitHub Pages**：仓库已内置 [`.github/workflows/static.yml`](../.github/workflows/static.yml)。推送到 `main` 分支后，在 GitHub 仓库 **Settings → Pages → Source** 选择 **GitHub Actions**，即可自动发布静态网页版。
-- **Cloud Run / 任意 Node 服务器**：直接运行 `node server.js`（监听环境变量 `PORT`，内置 `/healthz` 健康检查与 MP4 Range 分段播放）。
+- **Cloud Run / 任意 Node 服务器**：直接运行 `node server.js`（监听环境变量 `PORT`，内置 `/healthz` 健康检查与 MP4 Range 分段播放），或使用根目录 [Dockerfile](../Dockerfile) 部署。
+- **任意静态托管服务（GitHub Pages / Cloudflare Pages / Vercel 等）**：本项目前端为纯静态资源，直接以仓库根目录作为发布目录即可（如需使用 GitHub Pages，可在仓库 **Settings → Pages** 直接选择 `Deploy from a branch -> main / (root)`）。
