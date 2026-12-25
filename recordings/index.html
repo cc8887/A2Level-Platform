@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>A2Level v0.1 · 多档卷轴速度实测对比视频</title>
+    <style>
+      :root {
+        --bg: #0b1020;
+        --panel: #11182c;
+        --border: #243154;
+        --text: #e6edf7;
+        --muted: #8ea0c2;
+        --cyan: #38f6ff;
+        --green: #34d399;
+        --amber: #fbbf24;
+        --red: #f87171;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'PingFang SC', sans-serif;
+        padding: 20px;
+      }
+      .wrap { max-width: 1280px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+      header {
+        display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+        background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px;
+      }
+      .title { font-size: 18px; font-weight: 700; }
+      .sub { font-size: 13px; color: var(--muted); margin-top: 3px; }
+      .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+      .btn {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 8px 14px; border-radius: 7px; font-size: 13px; font-weight: 600;
+        text-decoration: none; border: 1px solid var(--border); background: #161f38; color: var(--text);
+        cursor: pointer;
+      }
+      .btn:hover { border-color: var(--cyan); color: #fff; }
+      .btn-primary { background: var(--cyan); color: #06131f; border-color: var(--cyan); }
+      .btn-primary:hover { filter: brightness(1.08); color: #06131f; }
+      .player-card {
+        background: #060914; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      }
+      video { width: 100%; display: block; aspect-ratio: 16 / 9; background: #000; }
+      .chapters {
+        display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 14px;
+        background: var(--panel); border-top: 1px solid var(--border);
+      }
+      .chap {
+        font-size: 12px; padding: 5px 10px; border-radius: 6px;
+        background: #161f38; border: 1px solid var(--border); color: #cbd5e1; cursor: pointer;
+      }
+      .chap:hover { border-color: var(--cyan); color: var(--cyan); }
+      .card {
+        background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px;
+      }
+      .card h2 { font-size: 14px; color: var(--cyan); margin-bottom: 10px; }
+      table { width: 100%; border-collapse: collapse; font-family: 'Courier New', monospace; font-size: 13px; }
+      th, td { padding: 7px 10px; border-bottom: 1px solid #1c2847; text-align: right; }
+      th { color: var(--muted); font-family: system-ui, sans-serif; font-size: 12px; }
+      th:first-child, td:first-child { text-align: left; }
+      .pass { color: var(--green); font-weight: 700; }
+      .starved { color: var(--red); font-weight: 700; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <div class="title">A2Level v0.1 · 真实 SGLang (Qwen4-35B-A3B) 整页多档卷轴速度对比实录</div>
+          <div class="sub">1600×900 · 30fps H.264 MP4 · 时长 80.4s · NVIDIA L4 (58 tok/s) · 飞行无敌 + 恒速阶梯压测（2.0 / 3.0 / 3.5 / 5.0 格/s）</div>
+        </div>
+        <div class="actions">
+          <a class="btn btn-primary" href="./a2level_speed_comparison.mp4" download="a2level_speed_comparison.mp4">⬇ 下载原画 MP4 (9.8 MB)</a>
+          <a class="btn" href="/">🎮 返回在线验证台</a>
+        </div>
+      </header>
+
+      <div class="player-card">
+        <video id="demo-video" controls playsinline preload="metadata" poster="./poster.png">
+          <source src="./a2level_speed_comparison.mp4" type="video/mp4" />
+        </video>
+        <div class="chapters">
+          <button class="chap" data-t="1">0:01 配置 SGLang 参数 &amp; 飞行无敌</button>
+          <button class="chap" data-t="7">0:07 预热缓冲 (AI 实时吐字造路)</button>
+          <button class="chap" data-t="12">0:12 档位1 · 2.0 格/s (稳态)</button>
+          <button class="chap" data-t="27">0:27 档位2 · 3.0 格/s (稳态)</button>
+          <button class="chap" data-t="42">0:42 档位3 · 3.5 格/s (极限稳态)</button>
+          <button class="chap" data-t="57">0:57 档位4 · 5.0 格/s (失速触发应急桥)</button>
+          <button class="chap" data-t="73">1:13 完整 4 档对比结论表</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>视频中实测同屏记录汇总（共 155 条 AI 指令 · 平均 Decode 58 tok/s · JSON 错率 0.7% / 1.3% · 端侧修复率 13.0%）</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>卷轴档位 (格/s)</th>
+              <th>AI 产路 (格/s)</th>
+              <th>Decode</th>
+              <th>TTFT</th>
+              <th>最低缓冲</th>
+              <th>净缓冲变化</th>
+              <th>应急桥</th>
+              <th>JSON 错率 (硬/语法)</th>
+              <th>端侧修复率</th>
+              <th>结论</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>2.0</td><td>2.93</td><td>58 tok/s</td><td>967ms</td><td>12.6t</td><td>+6.5t</td><td>0</td><td>0.0% / 0.0%</td><td>7.4%</td><td class="pass">✓ 稳态通过</td></tr>
+            <tr><td>3.0</td><td>2.33</td><td>58 tok/s</td><td>748ms</td><td>14.2t</td><td>-3.0t</td><td>0</td><td>0.0% / 0.0%</td><td>10.0%</td><td class="pass">✓ 稳态通过</td></tr>
+            <tr><td>3.5</td><td>3.66</td><td>58 tok/s</td><td>758ms</td><td>10.5t</td><td>-1.4t</td><td>0</td><td>0.0% / 0.0%</td><td>19.4%</td><td class="pass">✓ 稳态通过</td></tr>
+            <tr><td>5.0</td><td>3.40</td><td>58 tok/s</td><td>764ms</td><td>3.0t</td><td>-12.0t</td><td>2</td><td>2.8% / 5.6%</td><td>11.4%</td><td class="starved">✕ 追不上</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <script>
+      const v = document.getElementById('demo-video');
+      document.querySelectorAll('.chap').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          v.currentTime = Number(btn.dataset.t || 0);
+          v.play();
+        });
+      });
+    </script>
+  </body>
+</html>

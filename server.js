@@ -20,6 +20,8 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
   '.wav': 'audio/wav',
   '.ttf': 'font/ttf',
   '.xml': 'application/xml; charset=utf-8',
@@ -35,6 +37,7 @@ function safeResolve(urlPath) {
     return null;
   }
   if (pathname === '/') pathname = '/index.html';
+  else if (pathname.endsWith('/')) pathname += 'index.html';
   for (const prefix of BLOCKED_PREFIXES) {
     if (pathname === prefix || pathname.startsWith(prefix + '/')) return null;
   }
@@ -84,9 +87,46 @@ const server = http.createServer((req, res) => {
         ? 'public, max-age=60'
         : 'public, max-age=86400';
 
+    const range = req.headers.range;
+    if (range && stat.size > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!m) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      const start = m[1] ? Number(m[1]) : 0;
+      const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+      if (start >= stat.size || start > end) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Type': contentType,
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      stream.pipe(res);
+      return;
+    }
+
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': stat.size,
+      'Accept-Ranges': 'bytes',
       'Cache-Control': cacheControl,
       'X-Content-Type-Options': 'nosniff',
     });
