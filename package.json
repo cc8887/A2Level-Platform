@@ -8,7 +8,8 @@
     "play": "node server.js --auto-port --open",
     "test": "node --test tests/a2level-parser.test.js",
     "bench": "node scripts/bench_a2level_api.mjs",
-    "stress": "node scripts/stress_scroll_bench.mjs"
+    "stress": "node scripts/stress_scroll_bench.mjs",
+    "headless": "node scripts/a2level_headless.mjs"
   },
   "engines": {
     "node": ">=18.0.0"

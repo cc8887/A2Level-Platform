@@ -93,6 +93,7 @@ A2Level-Platform/
 ├── tests/
 │   └── a2level-parser.test.js        # 15 项严格解析器、约束兜底与质量统计单元测试（npm test）
 ├── scripts/
+│   ├── a2level_headless.mjs          # 服务器端无头游戏压测 CLI（零依赖、自动发现模型、自适应速度阶梯、5项核心KPI汇总）
 │   ├── bench_a2level_api.mjs         # SGLang / OpenAI 串行小节吞吐与 TTFT 基准脚本
 │   └── stress_scroll_bench.mjs       # 实时多档恒速卷轴压测 CLI 脚本
 ├── notebooks/
@@ -104,7 +105,7 @@ A2Level-Platform/
 
 ---
 
-## 🧪 单元测试与压测命令
+## 🧪 单元测试与服务器端无头压测
 
 ```bash
 # 运行 15 项解析器与质量统计单测（Node.js 18+，零依赖）
@@ -113,8 +114,20 @@ npm test
 # 启动本地游戏服务并自动打开浏览器
 npm run play
 
-# 对 SGLang / OpenAI 兼容接口运行实时多档恒速压测
-node scripts/stress_scroll_bench.mjs --endpoint <API_URL> --model <MODEL_ID> --gpu-bw 864 --speeds 4,6,8,10
+# 【推荐】直接在模型部署服务器上运行无头版 A2Level 压测（默认连 http://127.0.0.1:30000，自动发现模型并自适应测速）
+npm run headless
+
+# 指定远程地址 / API Key，并导出 JSON 与 Markdown 报告
+node scripts/a2level_headless.mjs \
+  --endpoint https://<YOUR_ENDPOINT>/v1 \
+  --model qwen4 \
+  --api-key <API_KEY> \
+  --quick \
+  --json-out report.json \
+  --md-out report.md
+
+# 无 GPU 时离线自检（模拟 60 tok/s 模型流）
+node scripts/a2level_headless.mjs --mock --mock-tps 60 --quick
 ```
 
 ---
